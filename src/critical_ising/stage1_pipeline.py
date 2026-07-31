@@ -1073,11 +1073,6 @@ def _plot_parent_crop_mask(
         interpolation="nearest",
         rasterized=True,
     )
-    dim_overlay = np.ones((length, length, 4), dtype=np.float32)
-    dim_overlay[..., :3] = 1.0
-    dim_overlay[..., 3] = 0.58
-    dim_overlay[top : top + width, left : left + width, 3] = 0.0
-    full_axis.imshow(dim_overlay, interpolation="nearest", rasterized=True)
     full_mask = np.zeros((length, length), dtype=np.bool_)
     full_mask[top : top + width, left : left + width] = selected
     mask_overlay = np.ma.masked_where(~full_mask, full_mask.astype(np.float32))
