@@ -5,10 +5,14 @@ __pycache__/
 .pytest_cache/
 .coverage
 .venv/
+.uv-cache/
 build/
 dist/
 *.egg-info/
+wandb/
+checkpoints/
+*.pt
+*.pth
 
 # Generated Monte Carlo samples and figures.
 outputs/
-

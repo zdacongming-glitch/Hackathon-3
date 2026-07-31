@@ -1,6 +1,6 @@
 # Critical Ising Scale Extrapolation
 
-本目录保存 Hackathon 3 项目的全部代码。当前完成的是 **Stage 0：可信的二维 Ising Monte Carlo 参考分布**；后续 masked diffusion、Transformer 和尺度外推代码将在同一目录中继续扩展。
+本目录保存 Hackathon 3 项目的全部代码。当前已完成 **Stage 0：可信的二维 Ising Monte Carlo 参考分布**，并实现 **Stage 1：双向掩码 Transformer 生成基线**。Stage 1 的数据划分、模型、物理指标和门禁定义见 `STAGE1_PROTOCOL.md`。
 
 ## Stage 0 的目标
 
@@ -17,7 +17,7 @@
 
 Stage 0 不训练神经网络，核心是 CPU 上的 Numba JIT Wolff 采样和 NumPy FFT。当前本机约有 32GB 内存、20 个物理 CPU 核心，并已安装 NumPy、SciPy、Numba 和 Matplotlib。RTX 4070 在这一阶段不是瓶颈。
 
-当前 Python 环境中的 PyTorch DLL 有故障，但 Stage 0 不依赖 PyTorch。进入 Stage 1 前需要另行修复或新建干净的 CUDA/PyTorch 环境。
+原 base Python 环境中的 PyTorch DLL 有故障，但它没有被修改。Stage 1 已在项目内新建隔离的 `.venv`，使用可工作的 CUDA PyTorch；Stage 0 仍不依赖 PyTorch。
 
 ## 目录结构
 
@@ -105,3 +105,17 @@ python -m pip install -e ".[dev]"
 ## 独立性约定
 
 真正的独立重复单位是 Monte Carlo 链和充分分隔的时间 block，而不是单个 spin、单张 crop 或同一父组态的多个窗口。后续生成训练 crop 时必须先按链和父组态划分 train/validation/test，再进行裁剪。
+
+## Stage 1 快速开始
+
+Stage 1 使用项目内隔离环境和 CUDA PyTorch：
+
+```powershell
+uv sync --extra stage1 --extra dev
+.\.venv\Scripts\python.exe -m pytest -q
+.\.venv\Scripts\python.exe scripts\check_stage1_cuda.py --sizes 32 48 64
+.\.venv\Scripts\python.exe scripts\run_stage1.py --config configs\stage1_smoke.json
+.\.venv\Scripts\python.exe scripts\run_stage1.py --config configs\stage1_pilot.json --require-gate
+```
+
+Stage 1 训练和评估产物仍全部写入 `outputs/`，不会纳入 Git。

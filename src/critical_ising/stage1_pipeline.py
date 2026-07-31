@@ -1,0 +1,1345 @@
+"""End-to-end Stage 1 masked-generation training and physical evaluation."""
+
+from __future__ import annotations
+
+import csv
+from dataclasses import asdict
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import platform
+import random
+import sys
+import time
+from typing import Any
+
+import matplotlib
+
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+import numpy as np
+import torch
+
+from .masked_generation import (
+    absorbing_diffusion_sample,
+    corrupt_tokens,
+    masked_loss_and_accuracy,
+    masked_site_sums,
+    maskgit_sample,
+    nelbo_loss_and_accuracy,
+    objective_loss_and_accuracy,
+)
+from .masked_transformer import MaskedSpinTransformer, MaskedTransformerConfig
+from .stage1_data import (
+    ParentPool,
+    ParentSource,
+    discover_default_sources,
+    tokens_to_spins,
+)
+from .stage1_metrics import (
+    compare_ensembles,
+    ensemble_observables,
+    patch_shuffle,
+    to_json_safe,
+)
+
+
+def load_stage1_config(path: str | Path) -> dict[str, Any]:
+    """Load a Stage 1 JSON configuration."""
+    with Path(path).open("r", encoding="utf-8") as handle:
+        config = json.load(handle)
+    if not isinstance(config, dict):
+        raise ValueError("Stage 1 config must be a JSON object")
+    return config
+
+
+def _write_json(path: Path, payload: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps(to_json_safe(payload), ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+
+
+def _write_history(path: Path, rows: list[dict[str, Any]]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if not rows:
+        return
+    fieldnames: list[str] = []
+    for row in rows:
+        for key in row:
+            if key not in fieldnames:
+                fieldnames.append(key)
+    with path.open("w", newline="", encoding="utf-8-sig") as handle:
+        writer = csv.DictWriter(handle, fieldnames=fieldnames)
+        writer.writeheader()
+        writer.writerows(rows)
+
+
+def _resolve_device(requested: str) -> torch.device:
+    if requested == "auto":
+        return torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    device = torch.device(requested)
+    if device.type == "cuda" and not torch.cuda.is_available():
+        raise RuntimeError("CUDA was requested but torch.cuda.is_available() is False")
+    return device
+
+
+def _amp_dtype(name: str, device: torch.device) -> torch.dtype | None:
+    if device.type != "cuda" or name == "float32":
+        return None
+    if name == "bfloat16":
+        if not torch.cuda.is_bf16_supported():
+            raise RuntimeError("bfloat16 AMP was requested but is unsupported")
+        return torch.bfloat16
+    if name == "float16":
+        return torch.float16
+    raise ValueError("amp_dtype must be float32, float16, or bfloat16")
+
+
+def _autocast(device: torch.device, dtype: torch.dtype | None):
+    return torch.autocast(
+        device_type=device.type,
+        dtype=dtype,
+        enabled=dtype is not None,
+    )
+
+
+def _set_seed(seed: int) -> None:
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+
+
+def _learning_rate(
+    update: int,
+    *,
+    peak: float,
+    minimum: float,
+    warmup_updates: int,
+    total_updates: int,
+) -> float:
+    if warmup_updates > 0 and update <= warmup_updates:
+        return peak * update / warmup_updates
+    if total_updates <= warmup_updates:
+        return peak
+    progress = min(
+        max((update - warmup_updates) / (total_updates - warmup_updates), 0.0),
+        1.0,
+    )
+    coefficient = 0.5 * (1.0 + math.cos(math.pi * progress))
+    return minimum + coefficient * (peak - minimum)
+
+
+def _model_from_config(config: dict[str, Any]) -> MaskedSpinTransformer:
+    model_config = MaskedTransformerConfig(**config)
+    return MaskedSpinTransformer(model_config)
+
+
+def _source_manifest(
+    sources: dict[str, list[ParentSource]],
+    project_root: Path,
+) -> dict[str, list[dict[str, Any]]]:
+    manifest: dict[str, list[dict[str, Any]]] = {}
+    for split, entries in sources.items():
+        manifest[split] = []
+        for source in entries:
+            try:
+                path = str(source.path.relative_to(project_root))
+            except ValueError:
+                path = str(source.path)
+            manifest[split].append(
+                {
+                    "source_run": source.source_run,
+                    "path": path,
+                    "split": source.split,
+                    "chain": source.chain,
+                    "seed": source.seed,
+                    "n_samples": source.n_samples,
+                    "length": source.length,
+                    "source_key": source.source_key,
+                    "sha256": _sha256_file(source.path),
+                }
+            )
+    return manifest
+
+
+def _sha256_file(path: Path, chunk_size: int = 1024 * 1024) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        while chunk := handle.read(chunk_size):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def stage1_environment_report(
+    device: torch.device,
+    model: MaskedSpinTransformer,
+) -> dict[str, Any]:
+    """Collect non-sensitive environment and model information."""
+    report: dict[str, Any] = {
+        "python": sys.version,
+        "platform": platform.platform(),
+        "logical_cpu_count": os.cpu_count(),
+        "numpy": np.__version__,
+        "torch": torch.__version__,
+        "torch_cuda_build": torch.version.cuda,
+        "cuda_available": torch.cuda.is_available(),
+        "selected_device": str(device),
+        "parameter_count": sum(parameter.numel() for parameter in model.parameters()),
+        "trainable_parameter_count": sum(
+            parameter.numel() for parameter in model.parameters() if parameter.requires_grad
+        ),
+    }
+    if device.type == "cuda":
+        properties = torch.cuda.get_device_properties(device)
+        report.update(
+            {
+                "cuda_device_name": properties.name,
+                "cuda_total_memory_gb": properties.total_memory / 1024**3,
+                "cuda_capability": list(torch.cuda.get_device_capability(device)),
+                "cuda_bf16_supported": torch.cuda.is_bf16_supported(),
+            }
+        )
+    return report
+
+
+def _next_training_width(
+    widths: list[int],
+    update: int,
+    micro_step: int,
+    accumulation_steps: int,
+) -> int:
+    index = ((update - 1) * accumulation_steps + micro_step) % len(widths)
+    return widths[index]
+
+
+def _conditioning_values(
+    source: str,
+    *,
+    sampled_t: torch.Tensor,
+    realized_mask_ratio: torch.Tensor,
+) -> torch.Tensor:
+    if source == "sampled_t":
+        return sampled_t
+    if source == "realized_mask_ratio":
+        return realized_mask_ratio
+    if source == "none":
+        return torch.zeros_like(sampled_t)
+    raise ValueError(
+        "mask_conditioning must be 'sampled_t', "
+        "'realized_mask_ratio', or 'none'"
+    )
+
+
+def _prepare_validation_batches(
+    pool: ParentPool,
+    *,
+    widths: list[int],
+    batch_sizes: dict[int, int],
+    batches_per_width: int,
+    mask_ratios: list[float],
+    seed: int,
+    ensure_at_least_one: bool = True,
+) -> list[dict[str, Any]]:
+    """Freeze the clean-batch by noise-grid Cartesian product."""
+
+    if batches_per_width < 1:
+        raise ValueError("batches_per_width must be positive")
+    if not mask_ratios:
+        raise ValueError("mask_ratios must contain at least one noise level")
+    if any(value <= 0.0 or value > 1.0 for value in mask_ratios):
+        raise ValueError("validation noise levels must lie in (0, 1]")
+    batches: list[dict[str, Any]] = []
+    for width in widths:
+        batch_size = batch_sizes[width]
+        fixed = pool.fixed_evaluation_crops(
+            crop_size=width,
+            seed=seed + width,
+            max_parents=batches_per_width * batch_size,
+        )
+        generators = []
+        for grid_index, _ in enumerate(mask_ratios):
+            generator = torch.Generator(device="cpu")
+            generator.manual_seed(seed + 10_000 * width + grid_index)
+            generators.append(generator)
+        for batch_index in range(batches_per_width):
+            start = batch_index * batch_size
+            stop = start + batch_size
+            clean = torch.from_numpy(fixed.tokens[start:stop]).long()
+            if len(clean) != batch_size:
+                raise ValueError("not enough fixed validation parents")
+            for grid_index, ratio in enumerate(mask_ratios):
+                sampled_t = torch.full(
+                    (batch_size,),
+                    float(ratio),
+                    dtype=torch.float32,
+                )
+                corrupted, mask = corrupt_tokens(
+                    clean,
+                    sampled_t,
+                    ensure_at_least_one=ensure_at_least_one,
+                    generator=generators[grid_index],
+                )
+                realized = mask.flatten(1).float().mean(dim=1)
+                batches.append(
+                    {
+                        "width": width,
+                        "clean": clean,
+                        "corrupted": corrupted,
+                        "mask": mask,
+                        "sampled_t": sampled_t,
+                        "realized_mask_ratio": realized,
+                        "mask_ratio": realized,
+                        "grid_index": grid_index,
+                    }
+                )
+    return batches
+
+
+@torch.no_grad()
+def _masked_validation(
+    model: MaskedSpinTransformer,
+    batches: list[dict[str, Any]],
+    *,
+    device: torch.device,
+    amp_dtype: torch.dtype | None,
+    objective: str = "masked_mean",
+    mask_conditioning: str = "realized_mask_ratio",
+) -> dict[str, float]:
+    def finite_mean(values: list[float]) -> float:
+        finite = [value for value in values if math.isfinite(value)]
+        return float(np.mean(finite)) if finite else float("nan")
+
+    model.eval()
+    primary_losses: list[float] = []
+    masked_mean_losses: list[float] = []
+    fixed_n_losses: list[float] = []
+    accuracies: list[float] = []
+    by_width: dict[int, list[tuple[float, float, float]]] = {}
+    by_width_t: dict[tuple[int, int], dict[str, float]] = {}
+    for batch in batches:
+        width = int(batch["width"])
+        clean = batch["clean"].to(device=device, non_blocking=True)
+        corrupted = batch["corrupted"].to(device=device, non_blocking=True)
+        mask = batch["mask"].to(device=device, non_blocking=True)
+        sampled_t = batch["sampled_t"].to(device=device, non_blocking=True)
+        realized = batch["realized_mask_ratio"].to(
+            device=device,
+            non_blocking=True,
+        )
+        conditioning = _conditioning_values(
+            mask_conditioning,
+            sampled_t=sampled_t,
+            realized_mask_ratio=realized,
+        )
+        with _autocast(device, amp_dtype):
+            logits = model(corrupted, mask_ratio=conditioning)
+            fixed_n_loss, fixed_n_accuracy = nelbo_loss_and_accuracy(
+                logits,
+                clean,
+                mask,
+                sampled_t,
+            )
+            ce_sum, correct_sum, masked_count = masked_site_sums(
+                logits,
+                clean,
+                mask,
+            )
+        fixed_n_value = float(fixed_n_loss)
+        if bool(mask.any()):
+            masked_mean_loss, masked_mean_accuracy = (
+                masked_loss_and_accuracy(
+                    logits,
+                    clean,
+                    mask,
+                )
+            )
+            masked_mean_value = float(masked_mean_loss)
+            masked_mean_accuracy_value = float(masked_mean_accuracy)
+        else:
+            masked_mean_value = float("nan")
+            masked_mean_accuracy_value = float("nan")
+        if objective == "nelbo":
+            primary_value = fixed_n_value
+            accuracy_value = float(fixed_n_accuracy)
+        elif objective == "masked_mean":
+            primary_value = masked_mean_value
+            accuracy_value = masked_mean_accuracy_value
+        else:
+            raise ValueError("objective must be 'masked_mean' or 'nelbo'")
+        primary_losses.append(primary_value)
+        masked_mean_losses.append(masked_mean_value)
+        fixed_n_losses.append(fixed_n_value)
+        accuracies.append(accuracy_value)
+        by_width.setdefault(width, []).append(
+            (primary_value, fixed_n_value, accuracy_value)
+        )
+        key = (width, int(batch["grid_index"]))
+        accumulator = by_width_t.setdefault(
+            key,
+            {
+                "sampled_t": float(sampled_t[0]),
+                "ce_sum": 0.0,
+                "correct_sum": 0.0,
+                "masked_count": 0.0,
+                "fixed_n_sum": 0.0,
+                "batch_count": 0.0,
+            },
+        )
+        accumulator["ce_sum"] += float(ce_sum)
+        accumulator["correct_sum"] += float(correct_sum)
+        accumulator["masked_count"] += float(masked_count)
+        accumulator["fixed_n_sum"] += fixed_n_value
+        accumulator["batch_count"] += 1.0
+
+    per_grid_masked_ce: list[float] = []
+    per_grid_accuracy: list[float] = []
+    result: dict[str, float] = {
+        "val_masked_mean_ce": finite_mean(masked_mean_losses),
+        "val_fixed_n_nelbo": float(np.mean(fixed_n_losses)),
+        "val_accuracy": finite_mean(accuracies),
+    }
+    for (width, grid_index), values in sorted(by_width_t.items()):
+        masked_count = values["masked_count"]
+        if masked_count > 0.0:
+            masked_ce = values["ce_sum"] / masked_count
+            accuracy = values["correct_sum"] / masked_count
+        else:
+            masked_ce = float("nan")
+            accuracy = float("nan")
+        fixed_n = values["fixed_n_sum"] / values["batch_count"]
+        per_grid_masked_ce.append(masked_ce)
+        per_grid_accuracy.append(accuracy)
+        suffix = f"W{width}_t{grid_index}"
+        result[f"val_masked_ce_{suffix}"] = masked_ce
+        result[f"val_accuracy_{suffix}"] = accuracy
+        result[f"val_fixed_n_nelbo_{suffix}"] = fixed_n
+        result[f"val_sampled_t_{suffix}"] = values["sampled_t"]
+    result["val_upstream_grid_nelbo"] = finite_mean(per_grid_masked_ce)
+    result["val_nelbo"] = result["val_fixed_n_nelbo"]
+    result["val_grid_accuracy"] = finite_mean(per_grid_accuracy)
+    result["val_loss"] = (
+        result["val_nelbo"]
+        if objective == "nelbo"
+        else finite_mean(primary_losses)
+    )
+    for width, values in by_width.items():
+        result[f"val_loss_W{width}"] = finite_mean(
+            [value[0] for value in values]
+        )
+        result[f"val_fixed_n_nelbo_W{width}"] = float(
+            np.mean([value[1] for value in values])
+        )
+        result[f"val_accuracy_W{width}"] = finite_mean(
+            [value[2] for value in values]
+        )
+    model.train()
+    return result
+
+
+def _train(
+    model: MaskedSpinTransformer,
+    train_pool: ParentPool,
+    val_pool: ParentPool,
+    config: dict[str, Any],
+    *,
+    device: torch.device,
+    amp_dtype: torch.dtype | None,
+    output_dir: Path,
+    seed: int,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    training = config["training"]
+    data = config["data"]
+    loss_objective = str(training.get("loss_objective", "masked_mean"))
+    if loss_objective not in {"masked_mean", "nelbo"}:
+        raise ValueError("loss_objective must be 'masked_mean' or 'nelbo'")
+    mask_conditioning = str(
+        training.get("mask_conditioning", "realized_mask_ratio")
+    )
+    if mask_conditioning not in {
+        "sampled_t",
+        "realized_mask_ratio",
+        "none",
+    }:
+        raise ValueError(
+            "mask_conditioning must be 'sampled_t', "
+            "'realized_mask_ratio', or 'none'"
+        )
+    ensure_at_least_one = bool(training.get("ensure_at_least_one", True))
+    force_all_probability = float(training["force_all_mask_probability"])
+    noise_min = float(training["mask_ratio_min"])
+    noise_max = float(training["mask_ratio_max"])
+    if not 0.0 <= noise_min <= noise_max <= 1.0:
+        raise ValueError("training mask-ratio bounds must lie in [0, 1]")
+    if loss_objective == "nelbo":
+        if noise_min <= 0.0:
+            raise ValueError("NELBO training requires mask_ratio_min > 0")
+        if force_all_probability != 0.0:
+            raise ValueError(
+                "NELBO training requires force_all_mask_probability == 0"
+            )
+        if ensure_at_least_one:
+            raise ValueError(
+                "NELBO training requires ensure_at_least_one == false"
+            )
+    widths = [int(value) for value in data["train_widths"]]
+    batch_sizes = {
+        int(key): int(value)
+        for key, value in data["batch_size_by_width"].items()
+    }
+    for width in widths:
+        if width not in batch_sizes:
+            raise ValueError(f"missing batch size for training width {width}")
+
+    optimizer = torch.optim.AdamW(
+        model.parameters(),
+        lr=float(training["learning_rate"]),
+        betas=tuple(float(value) for value in training["betas"]),
+        weight_decay=float(training["weight_decay"]),
+    )
+    max_updates = int(training["max_updates"])
+    accumulation_steps = int(training["gradient_accumulation_steps"])
+    if max_updates < 1 or accumulation_steps < 1:
+        raise ValueError("max_updates and gradient_accumulation_steps must be positive")
+
+    use_scaler = amp_dtype == torch.float16
+    scaler = torch.amp.GradScaler(device.type, enabled=use_scaler)
+    generator = torch.Generator(device=device)
+    generator.manual_seed(seed + 1000)
+    mask_rng = np.random.default_rng(seed + 2000)
+    validation_batches = _prepare_validation_batches(
+        val_pool,
+        widths=widths,
+        batch_sizes=batch_sizes,
+        batches_per_width=int(training["validation_batches_per_width"]),
+        mask_ratios=[
+            float(value)
+            for value in (
+                training.get("validation_t_grid")
+                or training["validation_mask_ratios"]
+            )
+        ],
+        seed=seed + 3000,
+        ensure_at_least_one=ensure_at_least_one,
+    )
+    history: list[dict[str, Any]] = []
+    started = time.perf_counter()
+    best_val_loss = float("inf")
+    best_update = 0
+
+    model.train()
+    for update in range(1, max_updates + 1):
+        lr = _learning_rate(
+            update,
+            peak=float(training["learning_rate"]),
+            minimum=float(training["min_learning_rate"]),
+            warmup_updates=int(training["warmup_updates"]),
+            total_updates=max_updates,
+        )
+        for group in optimizer.param_groups:
+            group["lr"] = lr
+
+        optimizer.zero_grad(set_to_none=True)
+        update_losses: list[float] = []
+        update_accuracies: list[float] = []
+        update_sampled_t: list[float] = []
+        update_realized_mask_ratio: list[float] = []
+        update_widths: list[int] = []
+        for micro_step in range(accumulation_steps):
+            width = _next_training_width(
+                widths,
+                update,
+                micro_step,
+                accumulation_steps,
+            )
+            update_widths.append(width)
+            batch = train_pool.sample_batch(
+                batch_size=batch_sizes[width],
+                crop_size=width,
+            )
+            clean = torch.from_numpy(batch.tokens).to(
+                device=device,
+                dtype=torch.long,
+                non_blocking=True,
+            )
+            requested_ratios = mask_rng.uniform(
+                noise_min,
+                noise_max,
+                size=len(clean),
+            ).astype(np.float32)
+            sampled_t = torch.from_numpy(requested_ratios).to(device)
+            corrupted, mask = corrupt_tokens(
+                clean,
+                sampled_t,
+                force_all_mask_probability=force_all_probability,
+                ensure_at_least_one=ensure_at_least_one,
+                generator=generator,
+            )
+            realized_mask_ratio = mask.flatten(1).float().mean(dim=1)
+            conditioning = _conditioning_values(
+                mask_conditioning,
+                sampled_t=sampled_t,
+                realized_mask_ratio=realized_mask_ratio,
+            )
+            with _autocast(device, amp_dtype):
+                logits = model(corrupted, mask_ratio=conditioning)
+                loss, accuracy = objective_loss_and_accuracy(
+                    logits,
+                    clean,
+                    mask,
+                    objective=loss_objective,
+                    sampled_t=sampled_t,
+                )
+                scaled_loss = loss / accumulation_steps
+            scaler.scale(scaled_loss).backward()
+            update_losses.append(float(loss.detach()))
+            update_accuracies.append(float(accuracy.detach()))
+            update_sampled_t.append(float(sampled_t.mean()))
+            update_realized_mask_ratio.append(
+                float(realized_mask_ratio.mean())
+            )
+
+        scaler.unscale_(optimizer)
+        gradient_norm = torch.nn.utils.clip_grad_norm_(
+            model.parameters(),
+            float(training["grad_clip"]),
+        )
+        scaler.step(optimizer)
+        scaler.update()
+
+        row: dict[str, Any] = {
+            "update": update,
+            "elapsed_seconds": time.perf_counter() - started,
+            "learning_rate": lr,
+            "train_loss": float(np.mean(update_losses)),
+            "train_accuracy": float(np.mean(update_accuracies)),
+            "sampled_t_mean": float(np.mean(update_sampled_t)),
+            "realized_mask_ratio_mean": float(
+                np.mean(update_realized_mask_ratio)
+            ),
+            "gradient_norm": float(gradient_norm),
+            "microbatch_widths": ",".join(str(value) for value in update_widths),
+        }
+        should_validate = (
+            update == 1
+            or update % int(training["validation_interval"]) == 0
+            or update == max_updates
+        )
+        if should_validate:
+            validation = _masked_validation(
+                model,
+                validation_batches,
+                device=device,
+                amp_dtype=amp_dtype,
+                objective=loss_objective,
+                mask_conditioning=mask_conditioning,
+            )
+            row.update(validation)
+            if validation["val_loss"] < best_val_loss:
+                best_val_loss = validation["val_loss"]
+                best_update = update
+                torch.save(
+                    {
+                        "model_state": model.state_dict(),
+                        "model_config": asdict(model.config),
+                        "update": update,
+                        "val_loss": best_val_loss,
+                        "loss_objective": loss_objective,
+                        "mask_conditioning": mask_conditioning,
+                    },
+                    output_dir / "checkpoint_best.pt",
+                )
+        history.append(row)
+        if update == 1 or update % int(training["log_interval"]) == 0:
+            message = (
+                f"update {update:4d}/{max_updates} "
+                f"loss={row['train_loss']:.4f} "
+                f"acc={row['train_accuracy']:.3f} "
+                f"lr={lr:.2e} "
+                f"W={row['microbatch_widths']}"
+            )
+            if "val_loss" in row:
+                message += (
+                    f" val={row['val_loss']:.4f}"
+                    f"/{row['val_accuracy']:.3f}"
+                )
+            print(message, flush=True)
+
+    final_checkpoint = {
+        "model_state": model.state_dict(),
+        "model_config": asdict(model.config),
+        "optimizer_state": optimizer.state_dict(),
+        "update": max_updates,
+        "config": config,
+        "best_val_loss": best_val_loss,
+        "best_update": best_update,
+        "loss_objective": loss_objective,
+        "mask_conditioning": mask_conditioning,
+    }
+    torch.save(final_checkpoint, output_dir / "checkpoint_final.pt")
+    summary = {
+        "updates": max_updates,
+        "gradient_accumulation_steps": accumulation_steps,
+        "best_val_loss": best_val_loss,
+        "best_update": best_update,
+        "elapsed_seconds": time.perf_counter() - started,
+        "loss_objective": loss_objective,
+        "mask_conditioning": mask_conditioning,
+    }
+    if history:
+        summary.update(
+            {
+                key: value
+                for key, value in history[-1].items()
+                if key.startswith("val_")
+            }
+        )
+    if device.type == "cuda":
+        summary["peak_cuda_memory_mb"] = (
+            torch.cuda.max_memory_allocated(device) / 1024**2
+        )
+    return history, summary
+
+
+def _generate_samples(
+    model: MaskedSpinTransformer,
+    *,
+    width: int,
+    count: int,
+    batch_size: int,
+    method: str,
+    steps: int,
+    temperature: float,
+    confidence_noise_scale: float,
+    time_schedule: str,
+    time_grid: list[float] | None,
+    seed: int,
+    device: torch.device,
+    amp_dtype: torch.dtype | None,
+) -> np.ndarray:
+    generated: list[np.ndarray] = []
+    for start in range(0, count, batch_size):
+        current = min(batch_size, count - start)
+        with _autocast(device, amp_dtype):
+            if method == "maskgit":
+                tokens = maskgit_sample(
+                    model,
+                    (current, width, width),
+                    steps=steps,
+                    temperature=temperature,
+                    confidence_noise_scale=confidence_noise_scale,
+                    seed=seed + start,
+                    device=device,
+                )
+            elif method == "absorbing_diffusion":
+                tokens = absorbing_diffusion_sample(
+                    model,
+                    (current, width, width),
+                    steps=steps,
+                    temperature=temperature,
+                    schedule=time_schedule,
+                    time_grid=time_grid,
+                    seed=seed + start,
+                    device=device,
+                )
+            else:
+                raise ValueError(
+                    "sampling method must be 'maskgit' or "
+                    "'absorbing_diffusion'"
+                )
+        generated.append(tokens.cpu().numpy().astype(np.uint8, copy=False))
+    return tokens_to_spins(np.concatenate(generated, axis=0))
+
+
+def _plot_size_comparison(
+    model_samples: np.ndarray,
+    reference_samples: np.ndarray,
+    path: Path,
+) -> None:
+    model = ensemble_observables(model_samples)
+    reference = ensemble_observables(reference_samples)
+    figure, axes = plt.subplots(1, 3, figsize=(13.5, 3.8))
+    energy_bins = np.histogram_bin_edges(
+        np.concatenate((reference["energy"], model["energy"])),
+        bins=20,
+    )
+    axes[0].hist(
+        reference["energy"],
+        bins=energy_bins,
+        density=True,
+        alpha=0.55,
+        label="MC reference",
+    )
+    axes[0].hist(
+        model["energy"],
+        bins=energy_bins,
+        density=True,
+        alpha=0.55,
+        label="model",
+    )
+    axes[0].set_xlabel("open-boundary energy")
+    axes[0].set_ylabel("density")
+    axes[0].legend(frameon=False)
+
+    magnetization_bins = np.histogram_bin_edges(
+        np.concatenate(
+            (
+                reference["abs_magnetization"],
+                model["abs_magnetization"],
+            )
+        ),
+        bins=20,
+    )
+    axes[1].hist(
+        reference["abs_magnetization"],
+        bins=magnetization_bins,
+        density=True,
+        alpha=0.55,
+        label="MC reference",
+    )
+    axes[1].hist(
+        model["abs_magnetization"],
+        bins=magnetization_bins,
+        density=True,
+        alpha=0.55,
+        label="model",
+    )
+    axes[1].set_xlabel("absolute magnetization")
+    axes[1].set_ylabel("density")
+
+    reference_correlation = reference["correlation"]
+    model_correlation = model["correlation"]
+    axes[2].plot(
+        reference_correlation["r"][1:],
+        reference_correlation["correlation_raw"][1:],
+        marker="o",
+        markersize=3,
+        label="MC reference",
+    )
+    axes[2].plot(
+        model_correlation["r"][1:],
+        model_correlation["correlation_raw"][1:],
+        marker="s",
+        markersize=3,
+        label="model",
+    )
+    axes[2].set_xlabel("distance r")
+    axes[2].set_ylabel("G(r)")
+    axes[2].set_xscale("log")
+    axes[2].set_yscale("symlog", linthresh=1e-3)
+    axes[2].legend(frameon=False)
+    figure.tight_layout()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    figure.savefig(path, dpi=220, bbox_inches="tight")
+    plt.close(figure)
+
+
+def _gate_checks(
+    comparison: dict[str, Any],
+    thresholds: dict[str, float],
+) -> dict[str, bool]:
+    mapping = {
+        "energy_wasserstein": "max_energy_wasserstein",
+        "magnetization_wasserstein": "max_magnetization_wasserstein",
+        "abs_magnetization_wasserstein": "max_abs_magnetization_wasserstein",
+        "binder_u4_absolute_error": "max_binder_absolute_error",
+        "g_relative_l2": "max_g_relative_l2",
+        "g_connected_relative_l2": "max_g_connected_relative_l2",
+        "g_axis_relative_l2": "max_g_axis_relative_l2",
+        "g_diagonal_relative_l2": "max_g_diagonal_relative_l2",
+    }
+    return {
+        metric: float(comparison[metric]) <= float(thresholds[threshold])
+        for metric, threshold in mapping.items()
+    }
+
+
+@torch.no_grad()
+def _probe_forward_size(
+    model: MaskedSpinTransformer,
+    width: int,
+    *,
+    device: torch.device,
+    amp_dtype: torch.dtype | None,
+) -> dict[str, Any]:
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
+        torch.cuda.reset_peak_memory_stats(device)
+        torch.cuda.synchronize(device)
+    started = time.perf_counter()
+    try:
+        tokens = torch.full(
+            (1, width, width),
+            model.config.mask_token,
+            device=device,
+            dtype=torch.long,
+        )
+        with _autocast(device, amp_dtype):
+            logits = model(tokens, mask_ratio=1.0)
+        checksum = float(logits.float().mean())
+        if device.type == "cuda":
+            torch.cuda.synchronize(device)
+        result: dict[str, Any] = {
+            "width": width,
+            "status": "pass",
+            "elapsed_seconds": time.perf_counter() - started,
+            "logit_mean": checksum,
+        }
+        if device.type == "cuda":
+            result["peak_cuda_memory_mb"] = (
+                torch.cuda.max_memory_allocated(device) / 1024**2
+            )
+        return result
+    except RuntimeError as exc:
+        if device.type == "cuda" and "out of memory" in str(exc).lower():
+            torch.cuda.empty_cache()
+            return {
+                "width": width,
+                "status": "oom",
+                "elapsed_seconds": time.perf_counter() - started,
+                "error": str(exc),
+            }
+        raise
+
+
+def _evaluate_generation(
+    model: MaskedSpinTransformer,
+    sources: dict[str, list[ParentSource]],
+    config: dict[str, Any],
+    *,
+    output_dir: Path,
+    device: torch.device,
+    amp_dtype: torch.dtype | None,
+    seed: int,
+) -> dict[str, Any]:
+    sampling = config["sampling"]
+    evaluation = config["evaluation"]
+    sampler_method = str(sampling.get("method", "maskgit"))
+    mask_conditioning = str(
+        config.get("training", {}).get(
+            "mask_conditioning",
+            "realized_mask_ratio",
+        )
+    )
+    if (
+        sampler_method == "absorbing_diffusion"
+        and mask_conditioning != "sampled_t"
+    ):
+        raise ValueError(
+            "absorbing_diffusion sampling requires a model conditioned on "
+            "sampled_t, because each reverse kernel is evaluated at the "
+            "scheduled diffusion time t"
+        )
+    trained_widths = [int(value) for value in config["data"]["train_widths"]]
+    generated_counts = {
+        int(key): int(value)
+        for key, value in sampling["n_generated_by_width"].items()
+    }
+    generation_batches = {
+        int(key): int(value)
+        for key, value in sampling["batch_size_by_width"].items()
+    }
+    tile_sizes = {
+        int(key): int(value)
+        for key, value in evaluation["patch_tile_by_width"].items()
+    }
+    if len(sources["test"]) < 4:
+        raise ValueError("Stage 1 evaluation requires four independent test chains")
+    target_pool = ParentPool(sources["test"][:2], seed=seed + 3000)
+    control_pool = ParentPool(sources["test"][2:], seed=seed + 4000)
+    size_results: dict[str, Any] = {}
+    all_trained_gates_pass = True
+
+    model.eval()
+    for width in trained_widths:
+        generated = _generate_samples(
+            model,
+            width=width,
+            count=generated_counts[width],
+            batch_size=generation_batches[width],
+            method=sampler_method,
+            steps=int(sampling["steps"]),
+            temperature=float(sampling["temperature"]),
+            confidence_noise_scale=float(sampling["confidence_noise_scale"]),
+            time_schedule=str(sampling.get("time_schedule", "cosine")),
+            time_grid=(
+                [float(value) for value in sampling["time_grid"]]
+                if sampling.get("time_grid") is not None
+                else None
+            ),
+            seed=seed + 10_000 + width,
+            device=device,
+            amp_dtype=amp_dtype,
+        )
+        comparison_count = min(
+            len(generated),
+            int(evaluation["reference_parent_count"]),
+        )
+        target_batch = target_pool.fixed_evaluation_crops(
+            crop_size=width,
+            seed=seed + 20_000 + width,
+            max_parents=comparison_count,
+        )
+        control_batch = control_pool.fixed_evaluation_crops(
+            crop_size=width,
+            seed=seed + 25_000 + width,
+            max_parents=comparison_count,
+        )
+        reference = tokens_to_spins(target_batch.tokens)
+        independent_mc = tokens_to_spins(control_batch.tokens)
+        generated_for_comparison = generated[:comparison_count]
+        r_max = max(
+            int(evaluation["r_min"]),
+            int(math.floor(width * float(evaluation["r_max_fraction"]))),
+        )
+        comparison = compare_ensembles(
+            generated_for_comparison,
+            reference,
+            r_min=float(evaluation["r_min"]),
+            r_max=float(r_max),
+        )
+        mc_noise_baseline = compare_ensembles(
+            independent_mc,
+            reference,
+            r_min=float(evaluation["r_min"]),
+            r_max=float(r_max),
+        )
+        negative_control_repeats = []
+        for repeat in range(int(evaluation["patch_shuffle_repeats"])):
+            shuffled = patch_shuffle(
+                independent_mc,
+                tile_size=tile_sizes[width],
+                seed=seed + 30_000 + 100 * width + repeat,
+            )
+            negative_control_repeats.append(
+                compare_ensembles(
+                    shuffled,
+                    reference,
+                    r_min=float(evaluation["r_min"]),
+                    r_max=float(r_max),
+                )
+            )
+        median_shuffle_g = float(
+            np.median(
+                [
+                    entry["g_relative_l2"]
+                    for entry in negative_control_repeats
+                ]
+            )
+        )
+        median_shuffle_connected_g = float(
+            np.median(
+                [
+                    entry["g_connected_relative_l2"]
+                    for entry in negative_control_repeats
+                ]
+            )
+        )
+        negative_control = {
+            "n_repeats": len(negative_control_repeats),
+            "median_g_relative_l2": median_shuffle_g,
+            "median_g_connected_relative_l2": median_shuffle_connected_g,
+            "repeats": negative_control_repeats,
+        }
+        gates = _gate_checks(comparison, evaluation["gate_thresholds"])
+        gates["patch_shuffle_worse_than_model_g"] = (
+            median_shuffle_g
+            > float(comparison["g_relative_l2"])
+        )
+        gates["patch_shuffle_worse_than_model_connected_g"] = (
+            median_shuffle_connected_g
+            > float(comparison["g_connected_relative_l2"])
+        )
+        width_pass = all(gates.values())
+        all_trained_gates_pass = all_trained_gates_pass and width_pass
+        size_results[str(width)] = {
+            "comparison": comparison,
+            "independent_mc_noise_baseline": mc_noise_baseline,
+            "patch_shuffle_negative_control": negative_control,
+            "gates": gates,
+            "gate_pass": width_pass,
+            "target_reference_provenance": {
+                "source_keys": list(target_batch.source_keys),
+                "parent_indices": target_batch.parent_indices,
+                "top": target_batch.top,
+                "left": target_batch.left,
+            },
+            "independent_mc_control_provenance": {
+                "source_keys": list(control_batch.source_keys),
+                "parent_indices": control_batch.parent_indices,
+                "top": control_batch.top,
+                "left": control_batch.left,
+            },
+        }
+        np.savez_compressed(
+            output_dir / f"generated_W{width}.npz",
+            spins=generated,
+            width=np.int32(width),
+        )
+        np.savez_compressed(
+            output_dir / f"reference_crops_W{width}.npz",
+            spins=reference,
+            width=np.int32(width),
+        )
+        np.savez_compressed(
+            output_dir / f"independent_mc_control_W{width}.npz",
+            spins=independent_mc,
+            width=np.int32(width),
+        )
+        _plot_size_comparison(
+            generated_for_comparison,
+            reference,
+            output_dir / "figures" / f"stage1_W{width}.png",
+        )
+        print(
+            f"W={width}: energy W1={comparison['energy_wasserstein']:.4f}, "
+            f"m W1={comparison['magnetization_wasserstein']:.4f}, "
+            f"|m| W1={comparison['abs_magnetization_wasserstein']:.4f}, "
+            f"G rel-L2={comparison['g_relative_l2']:.4f}, "
+            f"Gc rel-L2={comparison['g_connected_relative_l2']:.4f}, "
+            f"gate={'PASS' if width_pass else 'FAIL'}",
+            flush=True,
+        )
+
+    probes = [
+        _probe_forward_size(
+            model,
+            int(width),
+            device=device,
+            amp_dtype=amp_dtype,
+        )
+        for width in evaluation["forward_probe_widths"]
+    ]
+    return {
+        "sampler": sampler_method,
+        "time_schedule": str(sampling.get("time_schedule", "cosine")),
+        "trained_size_results": size_results,
+        "all_trained_size_gates_pass": all_trained_gates_pass,
+        "forward_size_probes": probes,
+    }
+
+
+def _write_stage1_report(
+    path: Path,
+    result: dict[str, Any],
+    config: dict[str, Any],
+) -> None:
+    evaluation = result["evaluation"]
+    loss_objective = str(
+        config.get("training", {}).get("loss_objective", "masked_mean")
+    )
+    sampler = str(config.get("sampling", {}).get("method", "maskgit"))
+    probe_widths = ", ".join(
+        f"$W={entry['width']}$"
+        for entry in evaluation["forward_size_probes"]
+    )
+    lines = [
+        "# Stage 1 报告：临界 Ising 掩码生成基线",
+        "",
+        f"> 状态：**{result['status']}**  ",
+        f"> 设备：`{result['environment']['selected_device']}`  ",
+        f"> 训练耗时：{result['training']['elapsed_seconds']:.1f} 秒",
+        "",
+        "## 本阶段完成的内容",
+        "",
+        "- 按独立 Monte Carlo run/chain 先划分 train、validation、test，再裁 crop；",
+        "- 在固定临界点训练双向、非因果 Transformer；",
+        "- 对 query/key 使用 axial 2D RoPE，并以 mask ratio 条件化；",
+        f"- 训练目标：`{loss_objective}`；生成采样器：`{sampler}`；",
+        "- 用开放边界能量、磁化、Binder 累积量和两点关联函数 $G(r)$ 评估；",
+        "- 使用 patch-shuffle 作为破坏长程结构的负控制。",
+        "",
+        "## 训练分布内结果",
+        "",
+        "| $W$ | 能量 W1 | signed $m$ W1 | $|m|$ W1 | Binder 误差 | $G$ rel-$L_2$ | $G_c$ rel-$L_2$ | axis $G$ | diagonal $G$ | MC-vs-MC $G$ | 门禁 |",
+        "|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|:---:|",
+    ]
+    for width in config["data"]["train_widths"]:
+        entry = evaluation["trained_size_results"][str(width)]
+        comparison = entry["comparison"]
+        mc_baseline = entry["independent_mc_noise_baseline"]
+        lines.append(
+            f"| {width} | {comparison['energy_wasserstein']:.4f} | "
+            f"{comparison['magnetization_wasserstein']:.4f} | "
+            f"{comparison['abs_magnetization_wasserstein']:.4f} | "
+            f"{comparison['binder_u4_absolute_error']:.4f} | "
+            f"{comparison['g_relative_l2']:.4f} | "
+            f"{comparison['g_connected_relative_l2']:.4f} | "
+            f"{comparison['g_axis_relative_l2']:.4f} | "
+            f"{comparison['g_diagonal_relative_l2']:.4f} | "
+            f"{mc_baseline['g_relative_l2']:.4f} | "
+            f"{'PASS' if entry['gate_pass'] else 'FAIL'} |"
+        )
+    lines.extend(
+        [
+            "",
+            "## 尺寸接口探测",
+            "",
+            f"这里仅测试同一个 RoPE 模型能否在配置尺寸 {probe_widths} 做一次全 mask 前向传播；"
+            "它不是生成质量或真正尺度外推的证据。",
+            "",
+            "| $W$ | 状态 | 时间（秒） | 峰值显存（MB） |",
+            "|---:|:---:|---:|---:|",
+        ]
+    )
+    for probe in evaluation["forward_size_probes"]:
+        lines.append(
+            f"| {probe['width']} | {probe['status']} | "
+            f"{probe['elapsed_seconds']:.3f} | "
+            f"{probe.get('peak_cuda_memory_mb', float('nan')):.1f} |"
+        )
+    lines.extend(
+        [
+            "",
+            "## 解释边界",
+            "",
+            "- Stage 1 的成功标准只针对训练尺寸内的生成质量；",
+            f"- {probe_widths} 的单次前向通过只说明架构接口可以扩展，不说明模型学会临界长程物理；",
+            "- crop 来自同一父组态的多次裁剪属于技术重复，不作为独立统计重复；",
+            "- 此处 Binder 是大父场 crop 的 block Binder，不是同尺寸周期格点的 universal Binder 值；",
+            "- 当前门槛是 engineering gate；MC-vs-MC 点估计用于标注噪声量级，但尚未替代链级 bootstrap 置信区间；",
+            "- 真正的未见距离检验、尾部 $G(r)$ 和临界指数分析留给 Stage 2。",
+            "",
+        ]
+    )
+    path.write_text("\n".join(lines), encoding="utf-8")
+
+
+def run_stage1(
+    config: dict[str, Any],
+    project_root: str | Path,
+    *,
+    checkpoint_path: str | Path | None = None,
+) -> dict[str, Any]:
+    """Train and evaluate Stage 1, or evaluate a supplied checkpoint."""
+    root = Path(project_root).resolve()
+    output_dir = (root / config["output_dir"]).resolve()
+    output_dir.mkdir(parents=True, exist_ok=True)
+    (output_dir / "figures").mkdir(parents=True, exist_ok=True)
+    seed = int(config["seed"])
+    _set_seed(seed)
+    torch.set_float32_matmul_precision("high")
+
+    device = _resolve_device(str(config["training"]["device"]))
+    amp_dtype = _amp_dtype(str(config["training"]["amp_dtype"]), device)
+    sources = discover_default_sources(
+        root,
+        length=int(config["data"]["parent_length"]),
+    )
+    model = _model_from_config(config["model"]).to(device)
+    if device.type == "cuda":
+        torch.cuda.reset_peak_memory_stats(device)
+
+    environment = stage1_environment_report(device, model)
+    _write_json(output_dir / "run_config.json", config)
+    _write_json(output_dir / "environment.json", environment)
+    _write_json(
+        output_dir / "source_manifest.json",
+        _source_manifest(sources, root),
+    )
+
+    if checkpoint_path is None:
+        train_pool = ParentPool(
+            sources["train"],
+            seed=seed,
+            augment_d4=True,
+            global_spin_flip=True,
+        )
+        val_pool = ParentPool(
+            sources["val"],
+            seed=seed + 1,
+            augment_d4=False,
+            global_spin_flip=False,
+        )
+        history, training_summary = _train(
+            model,
+            train_pool,
+            val_pool,
+            config,
+            device=device,
+            amp_dtype=amp_dtype,
+            output_dir=output_dir,
+            seed=seed,
+        )
+        _write_history(output_dir / "training_history.csv", history)
+        _write_json(output_dir / "training_history.json", history)
+        checkpoint_choice = str(
+            config["training"].get("evaluation_checkpoint", "best")
+        )
+        if checkpoint_choice == "best":
+            selected_checkpoint = output_dir / "checkpoint_best.pt"
+        elif checkpoint_choice == "final":
+            selected_checkpoint = output_dir / "checkpoint_final.pt"
+        else:
+            raise ValueError(
+                "evaluation_checkpoint must be 'best' or 'final'"
+            )
+    else:
+        selected_checkpoint = Path(checkpoint_path).resolve()
+        training_summary = {
+            "updates": 0,
+            "gradient_accumulation_steps": 0,
+            "best_val_loss": float("nan"),
+            "best_update": 0,
+            "elapsed_seconds": 0.0,
+            "loss_objective": str(
+                config["training"].get("loss_objective", "masked_mean")
+            ),
+            "mask_conditioning": str(
+                config["training"].get(
+                    "mask_conditioning",
+                    "realized_mask_ratio",
+                )
+            ),
+            "reused_checkpoint": str(selected_checkpoint),
+        }
+    checkpoint = torch.load(
+        selected_checkpoint,
+        map_location=device,
+        weights_only=True,
+    )
+    model.load_state_dict(checkpoint["model_state"])
+    training_summary["evaluated_checkpoint"] = str(selected_checkpoint)
+    training_summary["evaluated_update"] = int(checkpoint["update"])
+
+    evaluation = _evaluate_generation(
+        model,
+        sources,
+        config,
+        output_dir=output_dir,
+        device=device,
+        amp_dtype=amp_dtype,
+        seed=seed,
+    )
+    status = (
+        "engineering_gate_pass"
+        if evaluation["all_trained_size_gates_pass"]
+        else "engineering_gate_fail"
+    )
+    result = {
+        "status": status,
+        "seed": seed,
+        "output_dir": str(output_dir),
+        "environment": environment,
+        "training": training_summary,
+        "evaluation": evaluation,
+    }
+    _write_json(output_dir / "stage1_result.json", result)
+    _write_stage1_report(
+        output_dir / "STAGE1_REPORT.md",
+        result,
+        config,
+    )
+    return result
+
+
+__all__ = [
+    "load_stage1_config",
+    "run_stage1",
+    "stage1_environment_report",
+]

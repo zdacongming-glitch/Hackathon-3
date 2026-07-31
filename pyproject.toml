@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "critical-ising-scale-extrapolation"
 version = "0.1.0"
-description = "Stage 0 Monte Carlo reference pipeline for critical Ising scale extrapolation."
+description = "Monte Carlo references and masked Transformers for critical Ising scale extrapolation."
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
@@ -17,6 +17,12 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest>=7.4,<9.0"]
+stage1 = [
+    "torch>=2.13.0",
+]
+
+[[tool.uv.index]]
+url = "https://download.pytorch.org/whl/cu126"
 
 [tool.setuptools]
 package-dir = {"" = "src"}
@@ -27,4 +33,3 @@ where = ["src"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-ra"
-
