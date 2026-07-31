@@ -1,0 +1,23 @@
+{
+  "run_name": "stage0_l512_extension",
+  "output_dir": "outputs/stage0_l512_extension",
+  "base_seed": 20260732,
+  "betas": [
+    {
+      "label": "critical",
+      "value": 0.44068679350977147
+    }
+  ],
+  "sizes": [512],
+  "n_chains": 4,
+  "n_samples_per_chain": 512,
+  "adaptation_sweeps": 5.0,
+  "pilot_cluster_steps": 256,
+  "pilot_rounds": 5,
+  "burnin_sweeps": 50.0,
+  "sweeps_between_samples": 2.0,
+  "save_samples": true,
+  "fft_batch_size": 16,
+  "eta_fit_r_min": 4,
+  "eta_fit_r_max_fraction": 0.25
+}

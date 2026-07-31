@@ -1,0 +1,27 @@
+{
+  "run_name": "stage0_smoke",
+  "output_dir": "outputs/stage0_smoke",
+  "base_seed": 20260731,
+  "betas": [
+    {
+      "label": "high_T",
+      "value": 0.3
+    },
+    {
+      "label": "critical",
+      "value": 0.44068679350977147
+    }
+  ],
+  "sizes": [16, 32],
+  "n_chains": 2,
+  "n_samples_per_chain": 48,
+  "adaptation_sweeps": 3.0,
+  "pilot_cluster_steps": 128,
+  "pilot_rounds": 2,
+  "burnin_sweeps": 8.0,
+  "sweeps_between_samples": 0.5,
+  "save_samples": true,
+  "fft_batch_size": 24,
+  "eta_fit_r_min": 2,
+  "eta_fit_r_max_fraction": 0.25
+}

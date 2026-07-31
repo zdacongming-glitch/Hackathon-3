@@ -1,0 +1,107 @@
+# Critical Ising Scale Extrapolation
+
+本目录保存 Hackathon 3 项目的全部代码。当前完成的是 **Stage 0：可信的二维 Ising Monte Carlo 参考分布**；后续 masked diffusion、Transformer 和尺度外推代码将在同一目录中继续扩展。
+
+## Stage 0 的目标
+
+- 使用周期边界 Wolff cluster Monte Carlo 生成独立链；
+- 先用不保存样本的短适应期估计平均 cluster size，再冻结固定的 cluster-step 采样间隔；
+- 用“cluster steps × 平均 cluster size ÷ 格点数”报告可跨尺寸比较的 sweep-equivalent 时间；
+- 计算能量、磁化、Binder 累积量、susceptibility、两点关联、结构因子、二阶矩关联长度和局部 Gibbs 校准；
+- 对 $4\times4$ 周期格点枚举全部 $2^{16}$ 个状态，并将 Wolff 样本与精确 Gibbs 期望比较；
+- 估计 integrated autocorrelation time 和 effective sample size；
+- 保存每条链的样本、逐链统计量、聚合曲线和论文质量图；
+- 用精确临界能量、$G(0)=1$、局部 Gibbs 条件概率等进行 sanity checks。
+
+## 为什么本机可以运行
+
+Stage 0 不训练神经网络，核心是 CPU 上的 Numba JIT Wolff 采样和 NumPy FFT。当前本机约有 32GB 内存、20 个物理 CPU 核心，并已安装 NumPy、SciPy、Numba 和 Matplotlib。RTX 4070 在这一阶段不是瓶颈。
+
+当前 Python 环境中的 PyTorch DLL 有故障，但 Stage 0 不依赖 PyTorch。进入 Stage 1 前需要另行修复或新建干净的 CUDA/PyTorch 环境。
+
+## 目录结构
+
+```text
+critical_ising_scale_extrapolation/
+├── configs/
+│   ├── stage0_smoke.json
+│   ├── stage0_local.json
+│   └── stage0_l512_extension.json
+├── scripts/
+│   ├── check_local_feasibility.py
+│   ├── audit_stage0.py
+│   ├── run_stage0.py
+│   └── validate_crops.py
+├── src/critical_ising/
+│   ├── wolff.py
+│   ├── exact.py
+│   ├── observables.py
+│   ├── diagnostics.py
+│   ├── crops.py
+│   ├── plotting.py
+│   └── pipeline.py
+├── tests/
+├── outputs/                 # 运行时生成，默认不纳入 Git
+├── pyproject.toml
+└── requirements-stage0.txt
+```
+
+## 快速开始
+
+在本目录执行：
+
+```powershell
+python -m pytest -q
+python scripts/check_local_feasibility.py
+python scripts/run_stage0.py --config configs/stage0_smoke.json
+```
+
+smoke run 通过后运行本地正式配置：
+
+```powershell
+python scripts/run_stage0.py --config configs/stage0_local.json
+python scripts/validate_crops.py
+python scripts/audit_stage0.py
+```
+
+如果希望把包安装为 editable：
+
+```powershell
+python -m pip install -e ".[dev]"
+```
+
+运行脚本本身会自动把 `src` 加入模块搜索路径，因此在当前已满足依赖的环境里无需先安装。
+
+## 三个默认配置
+
+`stage0_smoke.json` 只用于验证代码正确性和运行链路，样本量不能用于研究结论。
+
+`stage0_local.json` 是 RTX 4070 笔记本配套 CPU 可以承担的本地参考配置：
+
+- 温度：高温 $\beta=0.30$ 与精确临界点 $\beta_c$；
+- 尺寸：$L=32,64,128,256,512$；
+- 每个条件 4 条独立链；
+- 每链 256 个保存样本；
+- 50 个 sweep-equivalent burn-in；
+- 保存样本之间使用由 pilot 预先确定的固定 cluster-step 间隔，目标约为 1 个 sweep-equivalent 更新。
+
+这足以建立 Stage 0 管线和初步误差基线，但不自动等于发表级有效样本量。是否增加链长应根据实际 IAT、ESS 和关联尾部误差决定。
+
+`stage0_l512_extension.json` 是顺序追加配置：只有当本地 pilot 的临界 $L=512$ 最慢可观测量 ESS 未达到门槛时才运行。它不改变通过条件，只增加该条件的链长和固定采样间隔。
+
+## 输出
+
+每次运行会在配置指定目录中生成：
+
+- `run_config.json`：实际运行配置；
+- `environment.json`：Python、依赖和硬件信息；
+- `samples/`：每条独立链的压缩自旋样本；
+- `observables/`：每个条件的关联、结构因子与局部校准；
+- `tables/chain_metrics.csv`：逐链热力学量、IAT 和 ESS；
+- `tables/condition_summary.csv`：逐条件聚合结果；
+- `figures/`：PDF 与 300 DPI PNG；
+- `validation_report.json` 与 `STAGE0_REPORT.md`：自动检查和结果摘要。
+
+## 独立性约定
+
+真正的独立重复单位是 Monte Carlo 链和充分分隔的时间 block，而不是单个 spin、单张 crop 或同一父组态的多个窗口。后续生成训练 crop 时必须先按链和父组态划分 train/validation/test，再进行裁剪。
