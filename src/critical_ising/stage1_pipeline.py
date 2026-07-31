@@ -1100,17 +1100,6 @@ def _plot_parent_crop_mask(
             linewidth=2.0,
         )
     )
-    full_axis.annotate(
-        f"training crop W={width}",
-        xy=(left + width, top),
-        xytext=(0, -10),
-        textcoords="offset points",
-        ha="right",
-        va="bottom",
-        fontsize=8,
-        fontweight="bold",
-        color="#D55E00",
-    )
     full_axis.set_title(f"Full Wolff parent field\nL={length}, train split")
     full_axis.set_xlabel("lattice x")
     full_axis.set_ylabel("lattice y")
