@@ -56,6 +56,32 @@ def test_connected_correlation_subtracts_ensemble_mean_squared() -> None:
     )
 
 
+def test_connected_correlation_does_not_subtract_per_sample_m_squared() -> None:
+    positive = np.ones((2, 6, 6), dtype=np.int8)
+    symmetric_ensemble = np.concatenate((positive, -positive), axis=0)
+
+    radial = open_two_point_correlation(symmetric_ensemble)
+    directional = open_directional_correlations(symmetric_ensemble)
+
+    np.testing.assert_allclose(radial["correlation_raw"], 1.0)
+    np.testing.assert_allclose(radial["correlation_connected"], 1.0)
+    np.testing.assert_allclose(
+        directional["correlation_axis_connected"],
+        1.0,
+    )
+    assert radial["ensemble_mean_spin"] == 0.0
+    assert radial["connected_offset"] == 0.0
+    assert radial["n_configurations"] == 4
+
+
+def test_connected_correlation_rejects_single_configuration() -> None:
+    single = np.ones((1, 6, 6), dtype=np.int8)
+    with pytest.raises(ValueError, match="at least two configurations"):
+        open_two_point_correlation(single)
+    with pytest.raises(ValueError, match="at least two configurations"):
+        open_directional_correlations(single)
+
+
 def test_identical_ensemble_has_zero_discrepancies() -> None:
     rng = np.random.default_rng(12)
     samples = rng.choice((-1, 1), size=(12, 8, 8)).astype(np.int8)

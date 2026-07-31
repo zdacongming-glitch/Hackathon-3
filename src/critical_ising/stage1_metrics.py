@@ -63,32 +63,48 @@ def binder_cumulant(magnetization: np.ndarray) -> float:
 def open_two_point_correlation(
     samples: np.ndarray,
     batch_size: int = 16,
-) -> dict[str, np.ndarray | float]:
+) -> dict[str, np.ndarray | float | int]:
     """Return raw and connected radial two-point correlations.
 
-    The connected curve subtracts the square of the ensemble-wide mean spin,
-    ``E[s]**2``, from every radial bin.
+    The connected curve subtracts the square of one pooled mean over all
+    configurations and sites.  Per-configuration squared magnetizations are
+    never subtracted, because doing so removes the critical zero mode.
     """
     spins = _validate_spins(samples)
+    if spins.shape[0] < 2:
+        raise ValueError(
+            "connected correlation requires at least two configurations; "
+            "use open_window_correlation for a single-field raw correlation"
+        )
     result = open_window_correlation(spins, batch_size=batch_size)
-    mean_spin = float(np.mean(spins, dtype=np.float64))
+    ensemble_mean_spin = float(np.mean(spins, dtype=np.float64))
+    connected_offset = ensemble_mean_spin**2
     raw = np.asarray(result["correlation_raw"], dtype=np.float64)
     return {
         "r": np.asarray(result["r"], dtype=np.float64),
         "correlation_raw": raw,
-        "correlation_connected": raw - mean_spin**2,
+        "correlation_connected": raw - connected_offset,
         "pair_count": np.asarray(result["pair_count"], dtype=np.float64),
-        "mean_spin": mean_spin,
+        "mean_spin": ensemble_mean_spin,
+        "ensemble_mean_spin": ensemble_mean_spin,
+        "connected_offset": connected_offset,
+        "n_configurations": int(spins.shape[0]),
     }
 
 
-def open_directional_correlations(samples: np.ndarray) -> dict[str, np.ndarray | float]:
+def open_directional_correlations(
+    samples: np.ndarray,
+) -> dict[str, np.ndarray | float | int]:
     """Return non-wrapping axis and diagonal correlations.
 
     These curves retain directional information that radial averaging can hide,
     which makes them useful for detecting raster or row/column artifacts.
     """
     spins = _validate_spins(samples).astype(np.float64, copy=False)
+    if spins.shape[0] < 2:
+        raise ValueError(
+            "connected correlation requires at least two configurations"
+        )
     width = spins.shape[1]
     maximum = width // 2
     distances = np.arange(maximum + 1, dtype=np.float64)
@@ -113,14 +129,18 @@ def open_directional_correlations(samples: np.ndarray) -> dict[str, np.ndarray |
         diagonal[distance] = 0.5 * (
             float(np.mean(main_diagonal)) + float(np.mean(anti_diagonal))
         )
-    mean_spin = float(np.mean(spins))
+    ensemble_mean_spin = float(np.mean(spins))
+    connected_offset = ensemble_mean_spin**2
     return {
         "r": distances,
         "correlation_axis": axis,
         "correlation_diagonal": diagonal,
-        "correlation_axis_connected": axis - mean_spin**2,
-        "correlation_diagonal_connected": diagonal - mean_spin**2,
-        "mean_spin": mean_spin,
+        "correlation_axis_connected": axis - connected_offset,
+        "correlation_diagonal_connected": diagonal - connected_offset,
+        "mean_spin": ensemble_mean_spin,
+        "ensemble_mean_spin": ensemble_mean_spin,
+        "connected_offset": connected_offset,
+        "n_configurations": int(spins.shape[0]),
     }
 
 
