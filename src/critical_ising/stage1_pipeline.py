@@ -19,6 +19,8 @@ import matplotlib
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
+from matplotlib.colors import BoundaryNorm, ListedColormap
+from matplotlib.patches import Patch, Rectangle
 import numpy as np
 import torch
 
@@ -839,6 +841,570 @@ def _plot_size_comparison(
     plt.close(figure)
 
 
+def _save_figure_pair(figure: plt.Figure, path_stem: Path) -> None:
+    """Save one reproducible figure as a 300 DPI PNG and vector PDF."""
+    path_stem.parent.mkdir(parents=True, exist_ok=True)
+    figure.savefig(
+        path_stem.with_suffix(".png"),
+        dpi=300,
+        bbox_inches="tight",
+    )
+    figure.savefig(path_stem.with_suffix(".pdf"), bbox_inches="tight")
+
+
+def _plot_training_loss(
+    history: list[dict[str, Any]],
+    path_stem: Path,
+    *,
+    objective: str,
+    smoothing_window: int = 25,
+) -> None:
+    """Plot raw/smoothed training loss and fixed-validation loss."""
+    if not history:
+        raise ValueError("training history must not be empty")
+    updates = np.asarray([row["update"] for row in history], dtype=np.int64)
+    train_loss = np.asarray(
+        [row["train_loss"] for row in history],
+        dtype=np.float64,
+    )
+    finite = np.isfinite(train_loss)
+    if np.count_nonzero(finite) < 1:
+        raise ValueError("training history contains no finite train_loss")
+
+    window = min(max(int(smoothing_window), 1), len(train_loss))
+    kernel = np.ones(window, dtype=np.float64) / window
+    smoothed = np.convolve(train_loss, kernel, mode="valid")
+    smooth_updates = updates[window - 1 :]
+    val_updates = np.asarray(
+        [row["update"] for row in history if "val_loss" in row],
+        dtype=np.int64,
+    )
+    val_loss = np.asarray(
+        [row["val_loss"] for row in history if "val_loss" in row],
+        dtype=np.float64,
+    )
+
+    objective_labels = {
+        "masked_mean": "masked-site mean cross-entropy",
+        "nelbo": "fixed-N, 1/t-weighted NELBO",
+    }
+    objective_label = objective_labels.get(objective, objective)
+    figure, axis = plt.subplots(figsize=(6.75, 3.4))
+    axis.plot(
+        updates[finite],
+        train_loss[finite],
+        color="#56B4E9",
+        linewidth=0.7,
+        alpha=0.28,
+        label="training loss (per update)",
+    )
+    axis.plot(
+        smooth_updates,
+        smoothed,
+        color="#0072B2",
+        linewidth=2.0,
+        label=f"training loss ({window}-update mean)",
+    )
+    finite_val = np.isfinite(val_loss)
+    if np.any(finite_val):
+        axis.plot(
+            val_updates[finite_val],
+            val_loss[finite_val],
+            color="#D55E00",
+            marker="o",
+            markersize=4.5,
+            linewidth=1.6,
+            label="fixed validation loss",
+            zorder=3,
+        )
+        best_index = int(np.nanargmin(val_loss))
+        axis.scatter(
+            [val_updates[best_index]],
+            [val_loss[best_index]],
+            color="#D55E00",
+            edgecolor="white",
+            linewidth=0.7,
+            marker="*",
+            s=90,
+            zorder=4,
+            label="best validation checkpoint",
+        )
+    axis.set_xlabel("optimizer update")
+    axis.set_ylabel("loss")
+    axis.set_title(f"Stage 1 training trajectory: {objective_label}")
+    axis.grid(alpha=0.15, linewidth=0.6)
+    axis.spines["top"].set_visible(False)
+    axis.spines["right"].set_visible(False)
+    axis.legend(frameon=False, fontsize=8, ncol=2)
+    figure.tight_layout()
+    _save_figure_pair(figure, path_stem)
+    plt.close(figure)
+
+
+def _plot_configuration_examples(
+    model_samples: np.ndarray,
+    reference_samples: np.ndarray,
+    path_stem: Path,
+    *,
+    n_examples: int = 4,
+    seed: int = 0,
+) -> None:
+    """Compare unpaired complete Wolff crops and unconditional generations."""
+    model = np.asarray(model_samples)
+    reference = np.asarray(reference_samples)
+    if (
+        model.ndim != 3
+        or reference.ndim != 3
+        or model.shape[1:] != reference.shape[1:]
+    ):
+        raise ValueError(
+            "model and reference samples must have matching (n, W, W) shapes"
+        )
+    count = min(int(n_examples), len(model), len(reference))
+    if count < 1:
+        raise ValueError("at least one model and reference sample is required")
+    rng = np.random.default_rng(seed)
+    model_indices = rng.choice(len(model), size=count, replace=False)
+    reference_indices = rng.choice(len(reference), size=count, replace=False)
+
+    palette = ListedColormap(["#264653", "#F4A261"])
+    figure, axes = plt.subplots(
+        2,
+        count,
+        figsize=(1.75 * count, 4.0),
+        squeeze=False,
+    )
+    rows = (
+        (reference, reference_indices, "Wolff MC reference"),
+        (model, model_indices, "model generation"),
+    )
+    for row_index, (samples, indices, row_label) in enumerate(rows):
+        for column, sample_index in enumerate(indices):
+            sample = samples[int(sample_index)]
+            axis = axes[row_index, column]
+            axis.imshow(
+                sample,
+                cmap=palette,
+                vmin=-1,
+                vmax=1,
+                interpolation="nearest",
+                rasterized=True,
+            )
+            axis.set_title(
+                f"sample {column + 1}: m={np.mean(sample):+.3f}",
+                fontsize=8,
+            )
+            axis.set_xticks([])
+            axis.set_yticks([])
+            for spine in axis.spines.values():
+                spine.set_visible(False)
+        axes[row_index, 0].set_ylabel(
+            row_label,
+            fontsize=9,
+            fontweight="bold",
+            labelpad=9,
+        )
+    width = int(model.shape[-1])
+    figure.suptitle(
+        f"Complete W={width} configurations: unpaired ensemble draws\n"
+        "Model samples are unconditional generations, not reconstructions",
+        fontsize=10,
+        fontweight="bold",
+    )
+    figure.legend(
+        handles=(
+            Patch(facecolor="#264653", label="spin -1"),
+            Patch(facecolor="#F4A261", label="spin +1"),
+        ),
+        loc="lower center",
+        ncol=2,
+        frameon=False,
+        fontsize=8,
+    )
+    figure.subplots_adjust(top=0.80, bottom=0.12, wspace=0.05, hspace=0.18)
+    _save_figure_pair(figure, path_stem)
+    plt.close(figure)
+
+
+def _plot_parent_crop_mask(
+    parent: np.ndarray,
+    mask: np.ndarray,
+    path_stem: Path,
+    *,
+    top: int,
+    left: int,
+    sampled_t: float,
+) -> None:
+    """Show a full Wolff parent, one training crop, and its masked input."""
+    field = np.asarray(parent)
+    selected = np.asarray(mask, dtype=np.bool_)
+    if field.ndim != 2 or field.shape[0] != field.shape[1]:
+        raise ValueError("parent must be one square 2D configuration")
+    if not np.all((field == -1) | (field == 1)):
+        raise ValueError("parent must contain only -1 and +1 spins")
+    if selected.ndim != 2 or selected.shape[0] != selected.shape[1]:
+        raise ValueError("mask must be one square 2D array")
+    width = int(selected.shape[0])
+    length = int(field.shape[0])
+    if top < 0 or left < 0 or top + width > length or left + width > length:
+        raise ValueError("crop coordinates do not fit inside the parent field")
+
+    crop = field[top : top + width, left : left + width]
+    corrupted_display = crop.astype(np.int8, copy=True)
+    corrupted_display[selected] = 0
+    realized = float(np.mean(selected))
+
+    spin_palette = ListedColormap(["#264653", "#F4A261"])
+    input_palette = ListedColormap(["#264653", "#CC79A7", "#F4A261"])
+    input_norm = BoundaryNorm([-1.5, -0.5, 0.5, 1.5], input_palette.N)
+    figure, axes = plt.subplots(
+        1,
+        3,
+        figsize=(10.5, 3.8),
+        gridspec_kw={"width_ratios": (1.35, 1.0, 1.0)},
+    )
+
+    full_axis, clean_axis, masked_axis = axes
+    full_axis.imshow(
+        field,
+        cmap=spin_palette,
+        vmin=-1,
+        vmax=1,
+        interpolation="nearest",
+        rasterized=True,
+    )
+    dim_overlay = np.ones((length, length, 4), dtype=np.float32)
+    dim_overlay[..., :3] = 1.0
+    dim_overlay[..., 3] = 0.58
+    dim_overlay[top : top + width, left : left + width, 3] = 0.0
+    full_axis.imshow(dim_overlay, interpolation="nearest", rasterized=True)
+    full_mask = np.zeros((length, length), dtype=np.bool_)
+    full_mask[top : top + width, left : left + width] = selected
+    mask_overlay = np.ma.masked_where(~full_mask, full_mask.astype(np.float32))
+    full_axis.imshow(
+        mask_overlay,
+        cmap=ListedColormap(["#CC79A7"]),
+        vmin=0,
+        vmax=1,
+        alpha=0.90,
+        interpolation="nearest",
+        rasterized=True,
+    )
+    full_axis.add_patch(
+        Rectangle(
+            (left - 0.5, top - 0.5),
+            width,
+            width,
+            facecolor="none",
+            edgecolor="#D55E00",
+            linewidth=2.0,
+        )
+    )
+    full_axis.annotate(
+        f"training crop W={width}",
+        xy=(left + width, top),
+        xytext=(0, -10),
+        textcoords="offset points",
+        ha="right",
+        va="bottom",
+        fontsize=8,
+        fontweight="bold",
+        color="#D55E00",
+    )
+    full_axis.set_title(f"Full Wolff parent field\nL={length}, train split")
+    full_axis.set_xlabel("lattice x")
+    full_axis.set_ylabel("lattice y")
+
+    clean_axis.imshow(
+        crop,
+        cmap=spin_palette,
+        vmin=-1,
+        vmax=1,
+        interpolation="nearest",
+        rasterized=True,
+    )
+    clean_axis.set_title(f"Clean training target\nW={width}")
+    clean_axis.set_xticks([])
+    clean_axis.set_yticks([])
+
+    masked_axis.imshow(
+        corrupted_display,
+        cmap=input_palette,
+        norm=input_norm,
+        interpolation="nearest",
+        rasterized=True,
+    )
+    masked_axis.set_title(
+        "Corrupted model input\n"
+        f"sampled t={sampled_t:.2f}, realized={realized:.3f}"
+    )
+    masked_axis.set_xticks([])
+    masked_axis.set_yticks([])
+    for axis in (clean_axis, masked_axis):
+        for spine in axis.spines.values():
+            spine.set_visible(False)
+
+    figure.suptitle(
+        "Stage 1 data path: full Wolff field -> crop -> masked input",
+        fontsize=12,
+        fontweight="bold",
+    )
+    figure.legend(
+        handles=(
+            Patch(facecolor="#264653", label="spin -1"),
+            Patch(facecolor="#F4A261", label="spin +1"),
+            Patch(facecolor="#CC79A7", label="MASK / prediction site"),
+            Patch(
+                facecolor="none",
+                edgecolor="#D55E00",
+                linewidth=1.5,
+                label="training crop boundary",
+            ),
+        ),
+        loc="lower center",
+        ncol=4,
+        frameon=False,
+        fontsize=8,
+    )
+    figure.subplots_adjust(top=0.78, bottom=0.18, wspace=0.24)
+    _save_figure_pair(figure, path_stem)
+    plt.close(figure)
+
+
+def _create_parent_crop_mask_visualization(
+    train_sources: list[ParentSource],
+    config: dict[str, Any],
+    output_dir: Path,
+    *,
+    seed: int,
+) -> dict[str, Any]:
+    """Create one fixed training-corruption example without changing train RNG."""
+    if not train_sources:
+        raise ValueError("at least one training source is required")
+    width = max(int(value) for value in config["data"]["train_widths"])
+    crop_seed = seed + 50_000
+    mask_seed = seed + 51_000
+    example_pool = ParentPool(
+        train_sources,
+        seed=crop_seed,
+        augment_d4=False,
+        global_spin_flip=False,
+    )
+    crop_batch = example_pool.fixed_evaluation_crops(
+        crop_size=width,
+        seed=crop_seed,
+        max_parents=1,
+        augment_d4=False,
+        global_spin_flip=False,
+    )
+    source_key = crop_batch.source_keys[0]
+    source = next(
+        candidate
+        for candidate in train_sources
+        if candidate.source_key == source_key
+    )
+    parent_index = int(crop_batch.parent_indices[0])
+    top = int(crop_batch.top[0])
+    left = int(crop_batch.left[0])
+    with np.load(source.path, allow_pickle=False) as npz:
+        parent = np.asarray(npz["spins"][parent_index], dtype=np.int8)
+
+    sampled_t_value = float(
+        config.get("visualization", {}).get("parent_mask_ratio", 0.5)
+    )
+    if not 0.0 <= sampled_t_value <= 1.0:
+        raise ValueError("visualization parent_mask_ratio must lie in [0, 1]")
+    clean = torch.from_numpy(crop_batch.tokens).to(dtype=torch.long)
+    sampled_t = torch.full((1,), sampled_t_value, dtype=torch.float32)
+    generator = torch.Generator(device="cpu")
+    generator.manual_seed(mask_seed)
+    _, mask = corrupt_tokens(
+        clean,
+        sampled_t,
+        force_all_mask_probability=float(
+            config["training"]["force_all_mask_probability"]
+        ),
+        ensure_at_least_one=bool(
+            config["training"].get("ensure_at_least_one", True)
+        ),
+        generator=generator,
+    )
+    mask_array = mask[0].cpu().numpy().astype(np.bool_, copy=False)
+    safe_source_run = "".join(
+        character
+        if character.isalnum() or character in {"-", "_"}
+        else "-"
+        for character in source.source_run
+    ).strip("-_")
+    path_stem = output_dir / "figures" / (
+        f"stage1_parent_crop_mask_L{source.length}_W{width}_train_"
+        f"{safe_source_run or 'source'}_chain{source.chain}_seed{source.seed}_"
+        f"parent{parent_index}_top{top}_left{left}_fixed_noaug"
+    )
+    _plot_parent_crop_mask(
+        parent,
+        mask_array,
+        path_stem,
+        top=top,
+        left=left,
+        sampled_t=sampled_t_value,
+    )
+    provenance = {
+        "figure_png": str(path_stem.with_suffix(".png")),
+        "figure_pdf": str(path_stem.with_suffix(".pdf")),
+        "source_key": source.source_key,
+        "source_path": str(source.path),
+        "parent_index": parent_index,
+        "parent_length": int(source.length),
+        "crop_width": width,
+        "top": top,
+        "left": left,
+        "sampled_t": sampled_t_value,
+        "realized_mask_ratio": float(np.mean(mask_array)),
+        "crop_seed": crop_seed,
+        "mask_seed": mask_seed,
+        "d4_index": 0,
+        "global_spin_flip": False,
+        "note": (
+            "Fixed representative example; historical training microbatch "
+            "provenance was not recorded."
+        ),
+    }
+    _write_json(path_stem.with_suffix(".json"), provenance)
+    return provenance
+
+
+def _plot_correlation_diagnostic(
+    model_samples: np.ndarray,
+    reference_samples: np.ndarray,
+    path_stem: Path,
+    *,
+    model_label: str,
+) -> None:
+    """Plot raw and connected open-axis correlations in publication style."""
+    model = ensemble_observables(model_samples)["directional_correlation"]
+    reference = ensemble_observables(reference_samples)[
+        "directional_correlation"
+    ]
+    r = np.asarray(reference["r"], dtype=np.float64)[1:]
+    if not np.array_equal(r, np.asarray(model["r"], dtype=np.float64)[1:]):
+        raise ValueError("model and reference directional distances must match")
+    raw_reference = np.asarray(
+        reference["correlation_axis"], dtype=np.float64
+    )[1:]
+    raw_model = np.asarray(model["correlation_axis"], dtype=np.float64)[1:]
+    connected_reference = np.asarray(
+        reference["correlation_axis_connected"], dtype=np.float64
+    )[1:]
+    connected_model = np.asarray(
+        model["correlation_axis_connected"], dtype=np.float64
+    )[1:]
+
+    width = int(np.asarray(model_samples).shape[-1])
+    fit = (r >= 2.0) & (r <= width / 4.0) & (raw_reference > 0.0)
+    if np.count_nonzero(fit) < 2:
+        positive_indices = np.flatnonzero((r >= 1.0) & (raw_reference > 0.0))
+        if positive_indices.size < 2:
+            raise ValueError(
+                "not enough positive reference points for r^-1/4 guide"
+            )
+        fit = np.zeros_like(r, dtype=np.bool_)
+        fit[positive_indices[: min(4, positive_indices.size)]] = True
+    log_amplitude = float(
+        np.mean(np.log(raw_reference[fit]) + 0.25 * np.log(r[fit]))
+    )
+    guide = np.exp(log_amplitude) * r ** (-0.25)
+
+    figure, axes = plt.subplots(1, 2, figsize=(9.4, 4.1))
+    panels = (
+        (raw_reference, raw_model, "Raw axis correlation $G(r)$"),
+        (
+            connected_reference,
+            connected_model,
+            "Connected axis correlation $G_c(r)$",
+        ),
+    )
+    for axis, (reference_curve, model_curve, title) in zip(
+        axes, panels, strict=True
+    ):
+        axis.plot(
+            r,
+            np.where(reference_curve > 0.0, reference_curve, np.nan),
+            color="#222222",
+            linewidth=2.4,
+            label="Wolff MC reference",
+            zorder=3,
+        )
+        axis.plot(
+            r,
+            np.where(model_curve > 0.0, model_curve, np.nan),
+            color="#D55E00",
+            linewidth=2.4,
+            linestyle="--",
+            label=model_label,
+            zorder=3,
+        )
+        axis.plot(
+            r,
+            guide,
+            color="#7A7A7A",
+            linewidth=1.7,
+            linestyle=":",
+            label=r"$r^{-1/4}$ guide",
+            zorder=4,
+        )
+        axis.set_xscale("log")
+        axis.set_yscale("log")
+        axis.set_xlabel("distance r")
+        axis.set_title(title, fontsize=11, fontweight="bold")
+        axis.grid(True, which="both", alpha=0.18, linewidth=0.6)
+        axis.spines["top"].set_visible(False)
+        axis.spines["right"].set_visible(False)
+    axes[0].set_ylabel("correlation")
+    positive_connected = np.concatenate(
+        (
+            connected_reference[connected_reference > 0.0],
+            connected_model[connected_model > 0.0],
+            guide,
+        )
+    )
+    lower_connected = max(
+        10.0 ** math.floor(math.log10(float(np.min(positive_connected)))),
+        1e-6,
+    )
+    axes[1].set_ylim(lower_connected, 1.05)
+    nonpositive = np.flatnonzero(connected_model <= 0.0)
+    if nonpositive.size:
+        crossing_r = int(r[int(nonpositive[0])])
+        axes[1].text(
+            0.98,
+            0.04,
+            f"model $G_c(r) \\leq 0$ from r={crossing_r}",
+            transform=axes[1].transAxes,
+            ha="right",
+            va="bottom",
+            fontsize=8,
+            color="#D55E00",
+        )
+    figure.suptitle(
+        f"Stage 1 ensemble correlation diagnostic at W={width}",
+        fontsize=13,
+        fontweight="bold",
+    )
+    handles, labels = axes[0].get_legend_handles_labels()
+    figure.legend(
+        handles,
+        labels,
+        loc="lower center",
+        ncol=3,
+        frameon=False,
+        fontsize=9,
+    )
+    figure.subplots_adjust(top=0.78, bottom=0.22, wspace=0.24)
+    _save_figure_pair(figure, path_stem)
+    plt.close(figure)
+
+
 def _gate_checks(
     comparison: dict[str, Any],
     thresholds: dict[str, float],
@@ -936,6 +1502,17 @@ def _evaluate_generation(
             "scheduled diffusion time t"
         )
     trained_widths = [int(value) for value in config["data"]["train_widths"]]
+    objective_label = {
+        "masked_mean": "masked mean",
+        "nelbo": "NELBO",
+    }.get(
+        str(config.get("training", {}).get("loss_objective", "masked_mean")),
+        str(config.get("training", {}).get("loss_objective", "masked_mean")),
+    )
+    sampler_label = {
+        "maskgit": "MaskGIT",
+        "absorbing_diffusion": "absorbing diffusion",
+    }.get(sampler_method, sampler_method)
     generated_counts = {
         int(key): int(value)
         for key, value in sampling["n_generated_by_width"].items()
@@ -1096,6 +1673,24 @@ def _evaluate_generation(
             reference,
             output_dir / "figures" / f"stage1_W{width}.png",
         )
+        if width == max(trained_widths):
+            _plot_configuration_examples(
+                generated_for_comparison,
+                reference,
+                output_dir
+                / "figures"
+                / f"stage1_configuration_examples_W{width}",
+                n_examples=int(evaluation.get("configuration_examples", 4)),
+                seed=seed + 40_000 + width,
+            )
+            _plot_correlation_diagnostic(
+                generated_for_comparison,
+                reference,
+                output_dir
+                / "figures"
+                / f"stage1_correlation_diagnostic_W{width}",
+                model_label=f"{objective_label} + {sampler_label}",
+            )
         print(
             f"W={width}: energy W1={comparison['energy_wasserstein']:.4f}, "
             f"m W1={comparison['magnetization_wasserstein']:.4f}, "
@@ -1242,6 +1837,12 @@ def run_stage1(
         output_dir / "source_manifest.json",
         _source_manifest(sources, root),
     )
+    _create_parent_crop_mask_visualization(
+        sources["train"],
+        config,
+        output_dir,
+        seed=seed,
+    )
 
     if checkpoint_path is None:
         train_pool = ParentPool(
@@ -1268,6 +1869,11 @@ def run_stage1(
         )
         _write_history(output_dir / "training_history.csv", history)
         _write_json(output_dir / "training_history.json", history)
+        _plot_training_loss(
+            history,
+            output_dir / "figures" / "stage1_training_loss",
+            objective=str(training_summary["loss_objective"]),
+        )
         checkpoint_choice = str(
             config["training"].get("evaluation_checkpoint", "best")
         )

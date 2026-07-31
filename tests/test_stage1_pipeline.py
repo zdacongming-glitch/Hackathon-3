@@ -12,6 +12,10 @@ from critical_ising.stage1_pipeline import (
     _evaluate_generation,
     _gate_checks,
     _masked_validation,
+    _plot_correlation_diagnostic,
+    _plot_configuration_examples,
+    _plot_parent_crop_mask,
+    _plot_training_loss,
     _prepare_validation_batches,
     _write_stage1_report,
 )
@@ -237,3 +241,66 @@ def test_report_uses_configured_probe_width(tmp_path: Path) -> None:
     text = path.read_text(encoding="utf-8")
     assert "$W=16$" in text
     assert "$W=96" not in text
+
+
+def test_stage1_visualizations_write_png_and_pdf(tmp_path: Path) -> None:
+    rng = np.random.default_rng(91)
+    reference = rng.choice((-1, 1), size=(8, 10, 10)).astype(np.int8)
+    model = rng.choice((-1, 1), size=(8, 10, 10)).astype(np.int8)
+    configuration_stem = tmp_path / "configuration_examples"
+    _plot_configuration_examples(
+        model,
+        reference,
+        configuration_stem,
+        n_examples=3,
+        seed=17,
+    )
+
+    history: list[dict[str, float | int]] = []
+    for update in range(1, 31):
+        row: dict[str, float | int] = {
+            "update": update,
+            "train_loss": 0.7 - 0.01 * update,
+        }
+        if update in {1, 10, 20, 30}:
+            row["val_loss"] = 0.72 - 0.008 * update
+        history.append(row)
+    loss_stem = tmp_path / "training_loss"
+    _plot_training_loss(
+        history,
+        loss_stem,
+        objective="masked_mean",
+        smoothing_window=5,
+    )
+
+    parent = rng.choice((-1, 1), size=(32, 32)).astype(np.int8)
+    mask = rng.random((10, 10)) < 0.5
+    parent_stem = tmp_path / "parent_crop_mask"
+    _plot_parent_crop_mask(
+        parent,
+        mask,
+        parent_stem,
+        top=7,
+        left=11,
+        sampled_t=0.5,
+    )
+
+    correlation_stem = tmp_path / "correlation_diagnostic"
+    correlation_reference = np.ones((8, 10, 10), dtype=np.int8)
+    _plot_correlation_diagnostic(
+        model,
+        correlation_reference,
+        correlation_stem,
+        model_label="test model",
+    )
+
+    for stem in (
+        configuration_stem,
+        loss_stem,
+        parent_stem,
+        correlation_stem,
+    ):
+        for suffix in (".png", ".pdf"):
+            path = stem.with_suffix(suffix)
+            assert path.is_file()
+            assert path.stat().st_size > 100
