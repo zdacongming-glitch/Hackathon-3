@@ -119,3 +119,28 @@ uv sync --extra stage1 --extra dev
 ```
 
 Stage 1 训练和评估产物仍全部写入 `outputs/`，不会纳入 Git。
+
+训练在交互式终端中会显示基于 `tqdm` 的动态进度条，包括完成比例、
+update 速度、预计剩余时间、loss、accuracy 和 learning rate。非交互式运行
+仍会按 `training.log_interval` 输出纯文本进度，适合写入日志文件。
+
+AutoDL/Linux 上可把 50,000-update 训练放入可重新连接的 `screen` 会话：
+
+```bash
+cd /root/autodl-tmp/Hackathon-3
+mkdir -p outputs/logs
+screen -dmS stage1_50k -L -Logfile outputs/logs/stage1_50k.log bash -lc \
+  '/root/autodl-tmp/venvs/hackathon3-stage1/bin/python scripts/run_stage1.py --config configs/stage1_50k_server.json'
+```
+
+重新进入动态进度条界面：
+
+```bash
+screen -r stage1_50k
+```
+
+按 `Ctrl-A`、再按 `D` 可安全退出 screen 而不中止训练。也可以只查看定期日志：
+
+```bash
+tail -f /root/autodl-tmp/Hackathon-3/outputs/logs/stage1_50k.log
+```

@@ -23,6 +23,7 @@ from matplotlib.colors import BoundaryNorm, ListedColormap
 from matplotlib.patches import Patch, Rectangle
 import numpy as np
 import torch
+from tqdm.auto import tqdm
 
 from .masked_generation import (
     absorbing_diffusion_sample,
@@ -534,8 +535,20 @@ def _train(
     best_val_loss = float("inf")
     best_update = 0
 
+    progress = tqdm(
+        range(1, max_updates + 1),
+        desc="Stage 1 training",
+        unit="update",
+        dynamic_ncols=True,
+        mininterval=0.5,
+        smoothing=0.1,
+        disable=(
+            not bool(training.get("progress_bar", True))
+            or not sys.stderr.isatty()
+        ),
+    )
     model.train()
-    for update in range(1, max_updates + 1):
+    for update in progress:
         lr = _learning_rate(
             update,
             peak=float(training["learning_rate"]),
@@ -657,6 +670,14 @@ def _train(
                     output_dir / "checkpoint_best.pt",
                 )
         history.append(row)
+        postfix = {
+            "loss": f"{row['train_loss']:.4f}",
+            "acc": f"{row['train_accuracy']:.3f}",
+            "lr": f"{lr:.2e}",
+        }
+        if "val_loss" in row:
+            postfix["val"] = f"{row['val_loss']:.4f}"
+        progress.set_postfix(postfix, refresh=False)
         if update == 1 or update % int(training["log_interval"]) == 0:
             message = (
                 f"update {update:4d}/{max_updates} "
@@ -670,7 +691,10 @@ def _train(
                     f" val={row['val_loss']:.4f}"
                     f"/{row['val_accuracy']:.3f}"
                 )
-            print(message, flush=True)
+            if progress.disable:
+                print(message, flush=True)
+            else:
+                progress.write(message)
 
     final_checkpoint = {
         "model_state": model.state_dict(),

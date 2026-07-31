@@ -19,6 +19,7 @@ dependencies = [
 dev = ["pytest>=7.4,<9.0"]
 stage1 = [
     "torch>=2.13.0",
+    "tqdm>=4.66,<5.0",
 ]
 
 [[tool.uv.index]]
