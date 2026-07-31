@@ -139,7 +139,7 @@ screen -dmS stage1_50k -L -Logfile outputs/logs/stage1_50k.log bash -lc \
 screen -r stage1_50k
 ```
 
-按 `Ctrl-A`、再按 `D` 可安全退出 screen 而不中止训练。也可以只查看定期日志：
+按 `Ctrl-A`、再按 `d` 可安全退出 screen 而不中止训练。也可以只查看定期日志：
 
 ```bash
 tail -f /root/autodl-tmp/Hackathon-3/outputs/logs/stage1_50k.log
