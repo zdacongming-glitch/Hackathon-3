@@ -33,13 +33,25 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Return a nonzero status when any scientific gate fails.",
     )
+    parser.add_argument(
+        "--checkpoint",
+        type=Path,
+        help=(
+            "Skip training and re-evaluate this checkpoint with the configured "
+            "sampler. Existing training metadata in the output directory is kept."
+        ),
+    )
     return parser.parse_args()
 
 
 def main() -> int:
     args = parse_args()
     config = load_stage1_config(args.config.resolve())
-    result = run_stage1(config, PROJECT_ROOT)
+    result = run_stage1(
+        config,
+        PROJECT_ROOT,
+        checkpoint_path=args.checkpoint,
+    )
     print("\nStage 1 finished.")
     print(f"Output: {result['output_dir']}")
     print(f"Status: {result['status']}")

@@ -942,6 +942,73 @@ def _generate_samples(
     return tokens_to_spins(np.concatenate(generated, axis=0))
 
 
+def _sampling_repeat_plan(
+    *,
+    total_count: int,
+    repeat_count: int,
+    base_seed: int,
+    seed_stride: int,
+) -> list[dict[str, int]]:
+    """Partition a fixed total sample budget across independent sampler seeds."""
+
+    if total_count < 1:
+        raise ValueError("total_count must be positive")
+    if repeat_count < 1:
+        raise ValueError("sampling.seed_repeats must be positive")
+    if seed_stride < 1:
+        raise ValueError("sampling.seed_stride must be positive")
+    if total_count % repeat_count != 0:
+        raise ValueError(
+            "n_generated_by_width must be divisible by sampling.seed_repeats"
+        )
+    count = total_count // repeat_count
+    return [
+        {
+            "repeat_index": repeat,
+            "seed": base_seed + repeat * seed_stride,
+            "start": repeat * count,
+            "stop": (repeat + 1) * count,
+            "count": count,
+        }
+        for repeat in range(repeat_count)
+    ]
+
+
+def _sampling_repeat_summary(
+    repeats: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Summarize between-seed variation without treating samples as replicates."""
+
+    if not repeats:
+        raise ValueError("at least one sampling repeat is required")
+    metrics = (
+        "energy_wasserstein",
+        "magnetization_wasserstein",
+        "abs_magnetization_wasserstein",
+        "binder_u4_absolute_error",
+        "g_relative_l2",
+        "g_connected_relative_l2",
+        "g_axis_relative_l2",
+        "g_diagonal_relative_l2",
+    )
+    summary: dict[str, Any] = {
+        "n_seed_repeats": len(repeats),
+        "metrics": {},
+    }
+    for metric in metrics:
+        values = np.asarray(
+            [repeat["comparison"][metric] for repeat in repeats],
+            dtype=np.float64,
+        )
+        summary["metrics"][metric] = {
+            "mean": float(np.mean(values)),
+            "sd": float(np.std(values, ddof=1)) if len(values) > 1 else 0.0,
+            "min": float(np.min(values)),
+            "max": float(np.max(values)),
+        }
+    return summary
+
+
 def _plot_size_comparison(
     model_samples: np.ndarray,
     reference_samples: np.ndarray,
@@ -1680,6 +1747,8 @@ def _evaluate_generation(
         int(key): int(value)
         for key, value in sampling["n_generated_by_width"].items()
     }
+    seed_repeats = int(sampling.get("seed_repeats", 1))
+    seed_stride = int(sampling.get("seed_stride", 1_000_003))
     generation_batches = {
         int(key): int(value)
         for key, value in sampling["batch_size_by_width"].items()
@@ -1693,29 +1762,51 @@ def _evaluate_generation(
     target_pool = ParentPool(sources["test"][:2], seed=seed + 3000)
     control_pool = ParentPool(sources["test"][2:], seed=seed + 4000)
     size_results: dict[str, Any] = {}
+    sampling_seed_metric_rows: list[dict[str, Any]] = []
     all_trained_gates_pass = True
 
     model.eval()
     for width in trained_widths:
-        generated = _generate_samples(
-            model,
-            width=width,
-            count=generated_counts[width],
-            batch_size=generation_batches[width],
-            method=sampler_method,
-            steps=int(sampling["steps"]),
-            temperature=float(sampling["temperature"]),
-            confidence_noise_scale=float(sampling["confidence_noise_scale"]),
-            time_schedule=str(sampling.get("time_schedule", "cosine")),
-            time_grid=(
-                [float(value) for value in sampling["time_grid"]]
-                if sampling.get("time_grid") is not None
-                else None
-            ),
-            seed=seed + 10_000 + width,
-            device=device,
-            amp_dtype=amp_dtype,
+        repeat_plan = _sampling_repeat_plan(
+            total_count=generated_counts[width],
+            repeat_count=seed_repeats,
+            base_seed=seed + 10_000 + width,
+            seed_stride=seed_stride,
         )
+        generated_parts: list[np.ndarray] = []
+        for repeat in repeat_plan:
+            print(
+                f"W={width}: sampler seed "
+                f"{repeat['repeat_index'] + 1}/{seed_repeats}, "
+                f"seed={repeat['seed']}, n={repeat['count']}",
+                flush=True,
+            )
+            generated_parts.append(
+                _generate_samples(
+                    model,
+                    width=width,
+                    count=repeat["count"],
+                    batch_size=generation_batches[width],
+                    method=sampler_method,
+                    steps=int(sampling["steps"]),
+                    temperature=float(sampling["temperature"]),
+                    confidence_noise_scale=float(
+                        sampling["confidence_noise_scale"]
+                    ),
+                    time_schedule=str(
+                        sampling.get("time_schedule", "cosine")
+                    ),
+                    time_grid=(
+                        [float(value) for value in sampling["time_grid"]]
+                        if sampling.get("time_grid") is not None
+                        else None
+                    ),
+                    seed=repeat["seed"],
+                    device=device,
+                    amp_dtype=amp_dtype,
+                )
+            )
+        generated = np.concatenate(generated_parts, axis=0)
         comparison_count = min(
             len(generated),
             int(evaluation["reference_parent_count"]),
@@ -1743,6 +1834,57 @@ def _evaluate_generation(
             r_min=float(evaluation["r_min"]),
             r_max=float(r_max),
         )
+        seed_repeat_results: list[dict[str, Any]] = []
+        for repeat in repeat_plan:
+            repeat_samples = generated[
+                repeat["start"] : repeat["stop"]
+            ]
+            seed_repeat_results.append(
+                {
+                    **repeat,
+                    "comparison": compare_ensembles(
+                        repeat_samples,
+                        reference,
+                        r_min=float(evaluation["r_min"]),
+                        r_max=float(r_max),
+                    ),
+                }
+            )
+        seed_repeat_summary = _sampling_repeat_summary(seed_repeat_results)
+        for repeat in seed_repeat_results:
+            repeat_comparison = repeat["comparison"]
+            sampling_seed_metric_rows.append(
+                {
+                    "width": width,
+                    "repeat_index": repeat["repeat_index"],
+                    "sampling_seed": repeat["seed"],
+                    "n_generated": repeat["count"],
+                    "reference_count": len(reference),
+                    "sampling_steps": int(sampling["steps"]),
+                    "energy_wasserstein": repeat_comparison[
+                        "energy_wasserstein"
+                    ],
+                    "magnetization_wasserstein": repeat_comparison[
+                        "magnetization_wasserstein"
+                    ],
+                    "abs_magnetization_wasserstein": repeat_comparison[
+                        "abs_magnetization_wasserstein"
+                    ],
+                    "binder_u4_absolute_error": repeat_comparison[
+                        "binder_u4_absolute_error"
+                    ],
+                    "g_relative_l2": repeat_comparison["g_relative_l2"],
+                    "g_connected_relative_l2": repeat_comparison[
+                        "g_connected_relative_l2"
+                    ],
+                    "g_axis_relative_l2": repeat_comparison[
+                        "g_axis_relative_l2"
+                    ],
+                    "g_diagonal_relative_l2": repeat_comparison[
+                        "g_diagonal_relative_l2"
+                    ],
+                }
+            )
         mc_noise_baseline = compare_ensembles(
             independent_mc,
             reference,
@@ -1799,6 +1941,20 @@ def _evaluate_generation(
         all_trained_gates_pass = all_trained_gates_pass and width_pass
         size_results[str(width)] = {
             "comparison": comparison,
+            "sampling_design": {
+                "total_generated": len(generated),
+                "n_seed_repeats": seed_repeats,
+                "samples_per_seed": repeat_plan[0]["count"],
+                "seed_stride": seed_stride,
+                "seeds": [repeat["seed"] for repeat in repeat_plan],
+                "pooled_metrics_are_primary": True,
+                "shared_reference_across_seeds": True,
+                "seed_repeat_metrics_estimate": (
+                    "sampler stochastic variation for one fixed checkpoint"
+                ),
+            },
+            "sampling_seed_repeats": seed_repeat_results,
+            "sampling_seed_summary": seed_repeat_summary,
             "independent_mc_noise_baseline": mc_noise_baseline,
             "patch_shuffle_negative_control": negative_control,
             "gates": gates,
@@ -1820,6 +1976,27 @@ def _evaluate_generation(
             output_dir / f"generated_W{width}.npz",
             spins=generated,
             width=np.int32(width),
+            sampling_repeat_index=np.concatenate(
+                [
+                    np.full(
+                        repeat["count"],
+                        repeat["repeat_index"],
+                        dtype=np.int16,
+                    )
+                    for repeat in repeat_plan
+                ]
+            ),
+            sampling_seed=np.concatenate(
+                [
+                    np.full(
+                        repeat["count"],
+                        repeat["seed"],
+                        dtype=np.int64,
+                    )
+                    for repeat in repeat_plan
+                ]
+            ),
+            sampling_steps=np.int32(sampling["steps"]),
         )
         np.savez_compressed(
             output_dir / f"reference_crops_W{width}.npz",
@@ -1860,10 +2037,17 @@ def _evaluate_generation(
             f"|m| W1={comparison['abs_magnetization_wasserstein']:.4f}, "
             f"G rel-L2={comparison['g_relative_l2']:.4f}, "
             f"Gc rel-L2={comparison['g_connected_relative_l2']:.4f}, "
+            f"seed-G mean±sd="
+            f"{seed_repeat_summary['metrics']['g_relative_l2']['mean']:.4f}±"
+            f"{seed_repeat_summary['metrics']['g_relative_l2']['sd']:.4f}, "
             f"gate={'PASS' if width_pass else 'FAIL'}",
             flush=True,
         )
 
+    _write_history(
+        output_dir / "sampling_seed_metrics.csv",
+        sampling_seed_metric_rows,
+    )
     probes = [
         _probe_forward_size(
             model,
@@ -1875,6 +2059,12 @@ def _evaluate_generation(
     ]
     return {
         "sampler": sampler_method,
+        "sampling_steps": int(sampling["steps"]),
+        "sampling_seed_repeats": seed_repeats,
+        "sampling_seed_stride": seed_stride,
+        "sampling_seed_metrics_file": str(
+            output_dir / "sampling_seed_metrics.csv"
+        ),
         "time_schedule": str(sampling.get("time_schedule", "cosine")),
         "trained_size_results": size_results,
         "all_trained_size_gates_pass": all_trained_gates_pass,
@@ -2077,24 +2267,43 @@ def run_stage1(
                 "evaluation_checkpoint must be 'best' or 'final'"
             )
     else:
-        selected_checkpoint = Path(checkpoint_path).resolve()
-        training_summary = {
-            "updates": 0,
-            "gradient_accumulation_steps": 0,
-            "best_val_loss": float("nan"),
-            "best_update": 0,
-            "elapsed_seconds": 0.0,
-            "loss_objective": str(
-                config["training"].get("loss_objective", "masked_mean")
-            ),
-            "mask_conditioning": str(
-                config["training"].get(
-                    "mask_conditioning",
-                    "realized_mask_ratio",
-                )
-            ),
-            "reused_checkpoint": str(selected_checkpoint),
-        }
+        selected_checkpoint = Path(checkpoint_path)
+        if not selected_checkpoint.is_absolute():
+            selected_checkpoint = root / selected_checkpoint
+        selected_checkpoint = selected_checkpoint.resolve()
+        existing_result_path = output_dir / "stage1_result.json"
+        existing_training: dict[str, Any] | None = None
+        if existing_result_path.exists():
+            with existing_result_path.open("r", encoding="utf-8") as handle:
+                existing_result = json.load(handle)
+            if isinstance(existing_result, dict) and isinstance(
+                existing_result.get("training"),
+                dict,
+            ):
+                existing_training = dict(existing_result["training"])
+        if existing_training is None:
+            existing_training = {
+                "updates": 0,
+                "gradient_accumulation_steps": 0,
+                "best_val_loss": float("nan"),
+                "best_update": 0,
+                "elapsed_seconds": 0.0,
+                "loss_objective": str(
+                    config["training"].get(
+                        "loss_objective",
+                        "masked_mean",
+                    )
+                ),
+                "mask_conditioning": str(
+                    config["training"].get(
+                        "mask_conditioning",
+                        "realized_mask_ratio",
+                    )
+                ),
+            }
+        training_summary = existing_training
+        training_summary["evaluation_only"] = True
+        training_summary["reused_checkpoint"] = str(selected_checkpoint)
     checkpoint = torch.load(
         selected_checkpoint,
         map_location=device,

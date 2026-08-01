@@ -7,6 +7,10 @@ import pytest
 import torch
 
 from critical_ising.stage1_data import ParentPool, inspect_parent_source
+from critical_ising.masked_transformer import (
+    MaskedSpinTransformer,
+    MaskedTransformerConfig,
+)
 from critical_ising.stage1_metrics import compare_ensembles
 from critical_ising.stage1_pipeline import (
     _audit_train_source_ess,
@@ -18,6 +22,8 @@ from critical_ising.stage1_pipeline import (
     _plot_parent_crop_mask,
     _plot_training_loss,
     _prepare_validation_batches,
+    _sampling_repeat_plan,
+    _sampling_repeat_summary,
     _write_stage1_report,
 )
 
@@ -244,6 +250,140 @@ def test_diffusion_sampler_requires_sampled_t_conditioning(
             amp_dtype=None,
             seed=1,
         )
+
+
+def test_sampling_repeat_plan_preserves_total_budget() -> None:
+    plan = _sampling_repeat_plan(
+        total_count=1024,
+        repeat_count=4,
+        base_seed=100,
+        seed_stride=1_000_003,
+    )
+    assert [entry["count"] for entry in plan] == [256] * 4
+    assert [entry["seed"] for entry in plan] == [
+        100,
+        1_000_103,
+        2_000_106,
+        3_000_109,
+    ]
+    assert plan[0]["start"] == 0
+    assert plan[-1]["stop"] == 1024
+    with pytest.raises(ValueError, match="divisible"):
+        _sampling_repeat_plan(
+            total_count=10,
+            repeat_count=4,
+            base_seed=1,
+            seed_stride=2,
+        )
+
+
+def test_sampling_repeat_summary_uses_seed_as_replication_unit() -> None:
+    metric_names = (
+        "energy_wasserstein",
+        "magnetization_wasserstein",
+        "abs_magnetization_wasserstein",
+        "binder_u4_absolute_error",
+        "g_relative_l2",
+        "g_connected_relative_l2",
+        "g_axis_relative_l2",
+        "g_diagonal_relative_l2",
+    )
+    repeats = [
+        {"comparison": {name: value for name in metric_names}}
+        for value in (0.1, 0.3)
+    ]
+    summary = _sampling_repeat_summary(repeats)
+    assert summary["n_seed_repeats"] == 2
+    assert summary["metrics"]["g_relative_l2"]["mean"] == pytest.approx(0.2)
+    assert summary["metrics"]["g_relative_l2"]["sd"] == pytest.approx(
+        np.sqrt(0.02)
+    )
+
+
+def test_generation_evaluation_records_multiple_sampling_seeds(
+    tmp_path: Path,
+) -> None:
+    sources = []
+    for chain in range(4):
+        path = tmp_path / f"test_chain{chain}.npz"
+        spins = np.ones((8, 8, 8), dtype=np.int8)
+        spins[::2] = -1
+        np.savez_compressed(
+            path,
+            spins=spins,
+            beta=np.float64(0.44068679350977147),
+            length=np.int32(8),
+            chain=np.int32(chain),
+            seed=np.uint32(900 + chain),
+        )
+        sources.append(
+            inspect_parent_source(path, source_run="test", split="test")
+        )
+    output_dir = tmp_path / "evaluation"
+    (output_dir / "figures").mkdir(parents=True)
+    config = {
+        "data": {"train_widths": [4]},
+        "training": {
+            "mask_conditioning": "sampled_t",
+            "loss_objective": "nelbo",
+        },
+        "sampling": {
+            "method": "absorbing_diffusion",
+            "steps": 2,
+            "seed_repeats": 2,
+            "seed_stride": 101,
+            "temperature": 1.0,
+            "confidence_noise_scale": 1.0,
+            "time_schedule": "cosine",
+            "n_generated_by_width": {"4": 8},
+            "batch_size_by_width": {"4": 4},
+        },
+        "evaluation": {
+            "reference_parent_count": 8,
+            "patch_shuffle_repeats": 1,
+            "r_min": 1,
+            "r_max_fraction": 0.5,
+            "patch_tile_by_width": {"4": 2},
+            "forward_probe_widths": [4],
+            "configuration_examples": 2,
+            "gate_thresholds": _thresholds(10.0),
+        },
+    }
+    model = MaskedSpinTransformer(
+        MaskedTransformerConfig(
+            n_layer=1,
+            n_head=1,
+            n_embd=4,
+            dropout=0.0,
+            mlp_ratio=1,
+        )
+    )
+    result = _evaluate_generation(
+        model,
+        {"test": sources},
+        config,
+        output_dir=output_dir,
+        device=torch.device("cpu"),
+        amp_dtype=None,
+        seed=77,
+    )
+    width_result = result["trained_size_results"]["4"]
+    assert result["sampling_steps"] == 2
+    assert result["sampling_seed_repeats"] == 2
+    assert width_result["sampling_design"]["total_generated"] == 8
+    assert width_result["sampling_design"]["samples_per_seed"] == 4
+    assert width_result["sampling_design"]["shared_reference_across_seeds"]
+    assert len(width_result["sampling_seed_repeats"]) == 2
+    seed_table = (output_dir / "sampling_seed_metrics.csv").read_text(
+        encoding="utf-8-sig"
+    )
+    assert seed_table.count("\n") == 3
+    assert "sampling_seed" in seed_table
+    with np.load(output_dir / "generated_W4.npz") as archive:
+        assert archive["spins"].shape == (8, 4, 4)
+        assert archive["sampling_steps"].item() == 2
+        assert np.bincount(archive["sampling_repeat_index"]).tolist() == [4, 4]
+        assert len(np.unique(archive["sampling_seed"])) == 2
 
 
 def test_nelbo_validation_accepts_an_all_empty_mask_batch() -> None:
