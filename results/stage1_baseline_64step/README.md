@@ -32,7 +32,7 @@
 
 ## Pooled 评估结果
 
-| $W$ | Energy W1 | signed $m$ W1 | $|m|$ W1 | Binder error | $G$ rel-$L_2$ | $G_c$ rel-$L_2$ | axis $G$ | diagonal $G$ | MC-vs-MC $G$ | Gate |
+| $W$ | Energy W1 | signed $m$ W1 | $\lvert m \rvert$ W1 | Binder error | $G$ rel-$L_2$ | $G_c$ rel-$L_2$ | axis $G$ | diagonal $G$ | MC-vs-MC $G$ | Gate |
 |---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|:---:|
 | 32 | 0.0120 | 0.0455 | 0.0439 | 0.0440 | 0.0194 | 0.0198 | 0.0183 | 0.0380 | 0.0016 | PASS |
 | 48 | 0.0157 | 0.0384 | 0.0382 | 0.0388 | 0.0380 | 0.0385 | 0.0399 | 0.0535 | 0.0170 | PASS |
