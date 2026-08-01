@@ -2,6 +2,20 @@
 
 本目录保存 Hackathon 3 项目的全部代码。当前已完成 **Stage 0：可信的二维 Ising Monte Carlo 参考分布**，并实现 **Stage 1：双向掩码 Transformer 生成基线**。Stage 1 的数据划分、模型、物理指标和门禁定义见 `STAGE1_PROTOCOL.md`。
 
+## Latest Stage 1 baseline：64-step absorbing diffusion
+
+最新正式 baseline 训练 50,000 updates，并使用 validation-selected checkpoint（update 46,500）和 64-step absorbing sampler。每个训练宽度由 4 个 sampling seeds 共生成 1,024 个样本，并与 1,024 个独立 Monte Carlo reference crops 比较。
+
+| $W$ | $G(r)$ rel-$L_2$ | connected $G_c(r)$ rel-$L_2$ | Energy W1 | Gate |
+|---:|---:|---:|---:|:---:|
+| 32 | 0.0194 | 0.0198 | 0.0120 | PASS |
+| 48 | 0.0380 | 0.0385 | 0.0157 | PASS |
+| 64 | 0.0404 | 0.0393 | 0.0227 | PASS |
+
+![Stage 1 W=64 correlation diagnostic](results/stage1_baseline_64step/figures/correlation_W64.png)
+
+结果说明 64-step sampler 已能在训练尺度内恢复接近临界 Monte Carlo 参考分布的两点关联结构，但尚不能证明模型具备训练窗口之外的尺度外推能力。完整设置、图像、逐 seed 指标和解释边界见 [`results/stage1_baseline_64step/`](results/stage1_baseline_64step/README.md)。
+
 ## Stage 0 的目标
 
 - 使用周期边界 Wolff cluster Monte Carlo 生成独立链；
