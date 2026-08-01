@@ -38,6 +38,7 @@ from .masked_transformer import MaskedSpinTransformer, MaskedTransformerConfig
 from .stage1_data import (
     ParentPool,
     ParentSource,
+    discover_configured_sources,
     discover_default_sources,
     tokens_to_spins,
 )
@@ -56,6 +57,25 @@ def load_stage1_config(path: str | Path) -> dict[str, Any]:
     if not isinstance(config, dict):
         raise ValueError("Stage 1 config must be a JSON object")
     return config
+
+
+def _discover_stage1_sources(
+    project_root: Path,
+    data_config: dict[str, Any],
+) -> dict[str, list[ParentSource]]:
+    """Use explicit source runs when configured, otherwise retain the legacy split."""
+
+    parent_length = int(data_config["parent_length"])
+    source_spec = data_config.get("sources")
+    if source_spec is None:
+        return discover_default_sources(project_root, length=parent_length)
+    if not isinstance(source_spec, dict):
+        raise ValueError("data.sources must be a train/val/test object")
+    return discover_configured_sources(
+        project_root,
+        source_spec,
+        length=parent_length,
+    )
 
 
 def _write_json(path: Path, payload: Any) -> None:
@@ -171,6 +191,96 @@ def _source_manifest(
     return manifest
 
 
+def _parent_subset_manifest(pool: ParentPool) -> dict[str, Any]:
+    """Record the exact nested parent-frame subset used by a training pool."""
+
+    selected = pool.selected_parent_indices
+    return {
+        "selected_parent_count": pool.selected_parent_count,
+        "parent_limit": pool.parent_limit,
+        "parent_subset_seed": pool.parent_subset_seed,
+        "source_counts": {
+            source_key: len(indices) for source_key, indices in selected.items()
+        },
+        "parent_indices": selected,
+    }
+
+
+_SLOW_ESS_FIELDS = (
+    "energy_ess",
+    "abs_m_ess",
+    "m2_ess",
+    "m4_ess",
+    "s_min_ess",
+)
+
+
+def _audit_train_source_ess(
+    project_root: Path,
+    sources: list[ParentSource],
+) -> dict[str, Any]:
+    """Aggregate conservative Stage 0 slow-observable ESS across train chains."""
+
+    cached_rows: dict[str, list[dict[str, str]]] = {}
+    chain_results: list[dict[str, Any]] = []
+    for source in sources:
+        if source.source_run not in cached_rows:
+            table_path = (
+                project_root
+                / "outputs"
+                / source.source_run
+                / "tables"
+                / "chain_metrics.csv"
+            )
+            if not table_path.is_file():
+                raise FileNotFoundError(
+                    f"missing Stage 0 chain metrics for ESS audit: {table_path}"
+                )
+            with table_path.open("r", encoding="utf-8-sig", newline="") as handle:
+                cached_rows[source.source_run] = list(csv.DictReader(handle))
+
+        matches = [
+            row
+            for row in cached_rows[source.source_run]
+            if row.get("beta_label") == "critical"
+            and int(row["length"]) == source.length
+            and int(row["chain"]) == source.chain
+        ]
+        if len(matches) != 1:
+            raise ValueError(
+                "ESS audit requires exactly one critical chain-metrics row for "
+                f"{source.source_key}; found {len(matches)}"
+            )
+        ess_by_observable = {
+            field: float(matches[0][field]) for field in _SLOW_ESS_FIELDS
+        }
+        if any(
+            not np.isfinite(value) or value <= 0.0
+            for value in ess_by_observable.values()
+        ):
+            raise ValueError(
+                f"ESS audit found a non-positive or non-finite value for "
+                f"{source.source_key}: {ess_by_observable}"
+            )
+        chain_results.append(
+            {
+                "source_key": source.source_key,
+                "ess_by_observable": ess_by_observable,
+                "conservative_slow_ess": min(ess_by_observable.values()),
+            }
+        )
+
+    return {
+        "definition": "sum across chains of the minimum ESS over slow observables",
+        "slow_observables": list(_SLOW_ESS_FIELDS),
+        "n_chains": len(chain_results),
+        "total_conservative_slow_ess": float(
+            sum(row["conservative_slow_ess"] for row in chain_results)
+        ),
+        "chains": chain_results,
+    }
+
+
 def _sha256_file(path: Path, chunk_size: int = 1024 * 1024) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as handle:
@@ -244,15 +354,28 @@ def _prepare_validation_batches(
     *,
     widths: list[int],
     batch_sizes: dict[int, int],
-    batches_per_width: int,
+    batches_per_width: int | None = None,
+    parent_count_by_width: dict[int, int] | None = None,
     mask_ratios: list[float],
     seed: int,
     ensure_at_least_one: bool = True,
 ) -> list[dict[str, Any]]:
     """Freeze the clean-batch by noise-grid Cartesian product."""
 
-    if batches_per_width < 1:
+    if batches_per_width is None and parent_count_by_width is None:
+        raise ValueError(
+            "either batches_per_width or parent_count_by_width must be provided"
+        )
+    if batches_per_width is not None and batches_per_width < 1:
         raise ValueError("batches_per_width must be positive")
+    if parent_count_by_width is not None:
+        missing_widths = sorted(set(widths).difference(parent_count_by_width))
+        if missing_widths:
+            raise ValueError(
+                f"validation parent counts are missing widths {missing_widths}"
+            )
+        if any(parent_count_by_width[width] < 1 for width in widths):
+            raise ValueError("validation parent counts must be positive")
     if not mask_ratios:
         raise ValueError("mask_ratios must contain at least one noise level")
     if any(value <= 0.0 or value > 1.0 for value in mask_ratios):
@@ -260,25 +383,33 @@ def _prepare_validation_batches(
     batches: list[dict[str, Any]] = []
     for width in widths:
         batch_size = batch_sizes[width]
+        parent_count = (
+            int(parent_count_by_width[width])
+            if parent_count_by_width is not None
+            else int(batches_per_width) * batch_size
+        )
         fixed = pool.fixed_evaluation_crops(
             crop_size=width,
             seed=seed + width,
-            max_parents=batches_per_width * batch_size,
+            max_parents=parent_count,
         )
+        if len(fixed) != parent_count:
+            raise ValueError(
+                f"requested {parent_count} validation parents for W={width}, "
+                f"but only {len(fixed)} are available"
+            )
         generators = []
         for grid_index, _ in enumerate(mask_ratios):
             generator = torch.Generator(device="cpu")
             generator.manual_seed(seed + 10_000 * width + grid_index)
             generators.append(generator)
-        for batch_index in range(batches_per_width):
-            start = batch_index * batch_size
-            stop = start + batch_size
+        for batch_index, start in enumerate(range(0, parent_count, batch_size)):
+            stop = min(start + batch_size, parent_count)
             clean = torch.from_numpy(fixed.tokens[start:stop]).long()
-            if len(clean) != batch_size:
-                raise ValueError("not enough fixed validation parents")
             for grid_index, ratio in enumerate(mask_ratios):
+                current_batch_size = len(clean)
                 sampled_t = torch.full(
-                    (batch_size,),
+                    (current_batch_size,),
                     float(ratio),
                     dtype=torch.float32,
                 )
@@ -519,7 +650,21 @@ def _train(
         val_pool,
         widths=widths,
         batch_sizes=batch_sizes,
-        batches_per_width=int(training["validation_batches_per_width"]),
+        batches_per_width=(
+            int(training["validation_batches_per_width"])
+            if training.get("validation_batches_per_width") is not None
+            else None
+        ),
+        parent_count_by_width=(
+            {
+                int(key): int(value)
+                for key, value in training[
+                    "validation_parent_count_by_width"
+                ].items()
+            }
+            if training.get("validation_parent_count_by_width") is not None
+            else None
+        ),
         mask_ratios=[
             float(value)
             for value in (
@@ -708,6 +853,10 @@ def _train(
         "mask_conditioning": mask_conditioning,
     }
     torch.save(final_checkpoint, output_dir / "checkpoint_final.pt")
+    validation_parent_count_config = training.get(
+        "validation_parent_count_by_width"
+    )
+    legacy_validation_batches = training.get("validation_batches_per_width")
     summary = {
         "updates": max_updates,
         "gradient_accumulation_steps": accumulation_steps,
@@ -716,6 +865,17 @@ def _train(
         "elapsed_seconds": time.perf_counter() - started,
         "loss_objective": loss_objective,
         "mask_conditioning": mask_conditioning,
+        "train_parent_count": train_pool.selected_parent_count,
+        "train_parent_subset_seed": train_pool.parent_subset_seed,
+        "validation_parent_pool_count": val_pool.selected_parent_count,
+        "validation_parent_count_by_width": {
+            str(width): (
+                int(validation_parent_count_config[str(width)])
+                if validation_parent_count_config is not None
+                else int(legacy_validation_batches) * batch_sizes[width]
+            )
+            for width in widths
+        },
     }
     if history:
         summary.update(
@@ -1180,25 +1340,20 @@ def _plot_parent_crop_mask(
 
 
 def _create_parent_crop_mask_visualization(
-    train_sources: list[ParentSource],
+    train_pool: ParentPool,
     config: dict[str, Any],
     output_dir: Path,
     *,
     seed: int,
 ) -> dict[str, Any]:
     """Create one fixed training-corruption example without changing train RNG."""
+    train_sources = list(train_pool.sources)
     if not train_sources:
         raise ValueError("at least one training source is required")
     width = max(int(value) for value in config["data"]["train_widths"])
     crop_seed = seed + 50_000
     mask_seed = seed + 51_000
-    example_pool = ParentPool(
-        train_sources,
-        seed=crop_seed,
-        augment_d4=False,
-        global_spin_flip=False,
-    )
-    crop_batch = example_pool.fixed_evaluation_crops(
+    crop_batch = train_pool.fixed_evaluation_crops(
         crop_size=width,
         seed=crop_seed,
         max_parents=1,
@@ -1830,9 +1985,45 @@ def run_stage1(
 
     device = _resolve_device(str(config["training"]["device"]))
     amp_dtype = _amp_dtype(str(config["training"]["amp_dtype"]), device)
-    sources = discover_default_sources(
-        root,
-        length=int(config["data"]["parent_length"]),
+    data_config = config["data"]
+    sources = _discover_stage1_sources(root, data_config)
+    minimum_train_slow_ess = data_config.get("minimum_train_slow_ess")
+    train_source_ess: dict[str, Any] | None = None
+    if minimum_train_slow_ess is not None:
+        minimum_train_slow_ess = float(minimum_train_slow_ess)
+        if minimum_train_slow_ess <= 0.0:
+            raise ValueError("data.minimum_train_slow_ess must be positive")
+        train_source_ess = _audit_train_source_ess(root, sources["train"])
+        train_source_ess["minimum_required"] = minimum_train_slow_ess
+        train_source_ess["passed"] = bool(
+            train_source_ess["total_conservative_slow_ess"]
+            >= minimum_train_slow_ess
+        )
+        _write_json(output_dir / "train_source_ess.json", train_source_ess)
+        if not train_source_ess["passed"]:
+            raise ValueError(
+                "training source ESS gate failed: total conservative slow ESS "
+                f"is {train_source_ess['total_conservative_slow_ess']:.1f}, "
+                f"below required {minimum_train_slow_ess:.1f}"
+            )
+    parent_subset_seed = int(data_config.get("train_parent_subset_seed", seed + 17))
+    train_pool = ParentPool(
+        sources["train"],
+        seed=seed,
+        augment_d4=True,
+        global_spin_flip=True,
+        parent_limit=(
+            int(data_config["train_parent_limit"])
+            if data_config.get("train_parent_limit") is not None
+            else None
+        ),
+        parent_subset_seed=parent_subset_seed,
+    )
+    val_pool = ParentPool(
+        sources["val"],
+        seed=seed + 1,
+        augment_d4=False,
+        global_spin_flip=False,
     )
     model = _model_from_config(config["model"]).to(device)
     if device.type == "cuda":
@@ -1845,26 +2036,18 @@ def run_stage1(
         output_dir / "source_manifest.json",
         _source_manifest(sources, root),
     )
+    _write_json(
+        output_dir / "train_parent_subset.json",
+        _parent_subset_manifest(train_pool),
+    )
     _create_parent_crop_mask_visualization(
-        sources["train"],
+        train_pool,
         config,
         output_dir,
         seed=seed,
     )
 
     if checkpoint_path is None:
-        train_pool = ParentPool(
-            sources["train"],
-            seed=seed,
-            augment_d4=True,
-            global_spin_flip=True,
-        )
-        val_pool = ParentPool(
-            sources["val"],
-            seed=seed + 1,
-            augment_d4=False,
-            global_spin_flip=False,
-        )
         history, training_summary = _train(
             model,
             train_pool,

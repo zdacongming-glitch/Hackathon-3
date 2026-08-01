@@ -144,3 +144,35 @@ screen -r stage1_50k
 ```bash
 tail -f /root/autodl-tmp/Hackathon-3/outputs/logs/stage1_50k.log
 ```
+
+## 扩大样本量的确认性实验
+
+新增的确认性设计把 train、validation 和 test 分别放在独立的 Stage 0 run
+中，避免任何 Monte Carlo 链在数据划分之间复用：
+
+```bash
+python scripts/run_stage0.py --config configs/stage0_l512_train_expanded.json
+python scripts/run_stage0.py --config configs/stage0_l512_val_expanded.json
+python scripts/run_stage0.py --config configs/stage0_l512_test_expanded.json
+```
+
+训练池包含 8 条链、每链 512 个父组态，相邻保存组态间隔约为 2 个
+sweep-equivalent。Stage 1 开始前会读取 Stage 0 的逐链诊断，并要求慢变量的
+保守总 ESS 至少为 1000；未达到门槛时会在训练前停止。确认性训练使用每个宽度
+128 个 validation 父组态，并用 1024 个模型样本和 1024 个独立 Monte Carlo
+参考样本进行最终物理评估：
+
+```bash
+python scripts/run_stage1.py --config configs/stage1_50k_expanded_server.json
+```
+
+数据量消融固定同一个父组态排列与模型随机种子，依次使用
+192、384、768、1536 和 3072 个父组态；每个较小集合都是下一个集合的严格子集：
+
+```bash
+python scripts/run_stage1_data_ablation.py \
+  --config configs/stage1_50k_expanded_server.json
+```
+
+每次 Stage 1 运行都会把精确选择的父组态索引写入
+`train_parent_subset.json`，把训练数据 ESS 审计写入 `train_source_ess.json`。

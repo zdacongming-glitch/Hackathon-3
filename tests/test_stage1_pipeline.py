@@ -9,6 +9,7 @@ import torch
 from critical_ising.stage1_data import ParentPool, inspect_parent_source
 from critical_ising.stage1_metrics import compare_ensembles
 from critical_ising.stage1_pipeline import (
+    _audit_train_source_ess,
     _evaluate_generation,
     _gate_checks,
     _masked_validation,
@@ -94,6 +95,75 @@ def test_validation_crops_and_masks_are_fixed(tmp_path: Path) -> None:
         torch.tensor([0.25, 0.75, 1.0]),
     )
     assert first[-1]["mask"].all()
+
+
+def test_validation_can_request_an_exact_parent_count(tmp_path: Path) -> None:
+    rng = np.random.default_rng(12)
+    spins = rng.choice((-1, 1), size=(12, 10, 10)).astype(np.int8)
+    path = tmp_path / "parent_exact_count.npz"
+    np.savez_compressed(
+        path,
+        spins=spins,
+        beta=np.float64(0.44068679350977147),
+        length=np.int32(10),
+        chain=np.int32(0),
+        seed=np.uint32(124),
+    )
+    source = inspect_parent_source(path, source_run="validation", split="val")
+    batches = _prepare_validation_batches(
+        ParentPool([source], seed=999),
+        widths=[4],
+        batch_sizes={4: 2},
+        parent_count_by_width={4: 5},
+        mask_ratios=[0.25, 0.75],
+        seed=56,
+    )
+
+    assert len(batches) == 6
+    assert [len(batch["clean"]) for batch in batches] == [2, 2, 2, 2, 1, 1]
+    assert sum(
+        len(batch["clean"])
+        for batch in batches
+        if batch["grid_index"] == 0
+    ) == 5
+
+
+def test_train_source_ess_audit_sums_conservative_chain_values(
+    tmp_path: Path,
+) -> None:
+    sample_dir = tmp_path / "outputs" / "expanded" / "samples"
+    sample_dir.mkdir(parents=True)
+    sources = []
+    for chain, seed in ((0, 111), (1, 222)):
+        path = sample_dir / f"critical_beta0.44068679_L8_chain{chain}.npz"
+        np.savez_compressed(
+            path,
+            spins=np.ones((3, 8, 8), dtype=np.int8),
+            beta=np.float64(0.44068679350977147),
+            length=np.int32(8),
+            chain=np.int32(chain),
+            seed=np.uint32(seed),
+        )
+        sources.append(
+            inspect_parent_source(path, source_run="expanded", split="train")
+        )
+    table_dir = tmp_path / "outputs" / "expanded" / "tables"
+    table_dir.mkdir(parents=True)
+    table_dir.joinpath("chain_metrics.csv").write_text(
+        "beta_label,length,chain,energy_ess,abs_m_ess,m2_ess,m4_ess,s_min_ess\n"
+        "critical,8,0,150,140,130,120,100\n"
+        "critical,8,1,250,240,230,220,200\n",
+        encoding="utf-8",
+    )
+
+    audit = _audit_train_source_ess(tmp_path, sources)
+
+    assert audit["n_chains"] == 2
+    assert audit["total_conservative_slow_ess"] == pytest.approx(300.0)
+    assert [row["conservative_slow_ess"] for row in audit["chains"]] == [
+        100.0,
+        200.0,
+    ]
 
 
 class _ValidationModel(torch.nn.Module):

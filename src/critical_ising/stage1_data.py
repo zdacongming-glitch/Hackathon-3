@@ -279,6 +279,75 @@ def discover_default_sources(
     return result
 
 
+def discover_configured_sources(
+    project_root: str | Path,
+    source_spec: Mapping[str, Sequence[Mapping[str, object]]],
+    *,
+    length: int = 512,
+    critical_beta: float = DEFAULT_CRITICAL_BETA,
+) -> dict[str, list[ParentSource]]:
+    """Discover an explicit chain-level train/val/test source specification.
+
+    Each split contains one or more entries of the form
+    ``{"source_run": "run_name", "chains": [0, 1, ...]}``.  Complete chain
+    files are assigned to exactly one split before any parent frame or crop is
+    selected.  The legacy :func:`discover_default_sources` remains available for
+    configs that omit an explicit source specification.
+    """
+
+    required_splits = ("train", "val", "test")
+    missing_splits = [split for split in required_splits if split not in source_spec]
+    extra_splits = sorted(set(source_spec).difference(required_splits))
+    if missing_splits or extra_splits:
+        raise ValueError(
+            "source specification must contain exactly train/val/test; "
+            f"missing={missing_splits}, extra={extra_splits}"
+        )
+
+    root = Path(project_root).resolve()
+    result: dict[str, list[ParentSource]] = {split: [] for split in required_splits}
+    assigned_run_chains: set[tuple[str, int]] = set()
+    for split in required_splits:
+        entries = source_spec[split]
+        if not entries:
+            raise ValueError(f"source specification for {split!r} must be non-empty")
+        for entry in entries:
+            if not isinstance(entry, Mapping):
+                raise ValueError(f"source entry for {split!r} must be an object")
+            source_run_value = entry.get("source_run")
+            chains_value = entry.get("chains")
+            if not isinstance(source_run_value, str) or not source_run_value:
+                raise ValueError("each source entry requires a non-empty source_run")
+            if (
+                not isinstance(chains_value, Sequence)
+                or isinstance(chains_value, (str, bytes))
+                or not chains_value
+            ):
+                raise ValueError("each source entry requires a non-empty chains list")
+            chains = [int(chain) for chain in chains_value]
+            if any(chain < 0 for chain in chains) or len(set(chains)) != len(chains):
+                raise ValueError("source chains must be unique non-negative integers")
+            for chain in chains:
+                key = (source_run_value, chain)
+                if key in assigned_run_chains:
+                    raise ValueError(
+                        f"source run/chain {key!r} is assigned more than once"
+                    )
+                assigned_run_chains.add(key)
+            result[split].extend(
+                _discover_run(
+                    root,
+                    source_run=source_run_value,
+                    split_by_chain={chain: split for chain in chains},
+                    length=length,
+                    critical_beta=critical_beta,
+                )
+            )
+
+    assert_disjoint_splits(result)
+    return result
+
+
 def spins_to_tokens(spins: np.ndarray) -> np.ndarray:
     """Map Ising spins ``-1/+1`` to model tokens ``0/1``."""
     values = np.asarray(spins)
@@ -311,7 +380,7 @@ def apply_d4(array: np.ndarray, transform: int) -> np.ndarray:
 
 
 class ParentPool:
-    """Seeded crop sampler with lazy, once-per-chain in-memory loading."""
+    """Seeded crop sampler with optional nested parent-frame restriction."""
 
     def __init__(
         self,
@@ -320,6 +389,8 @@ class ParentPool:
         seed: int,
         augment_d4: bool = False,
         global_spin_flip: bool = False,
+        parent_limit: int | None = None,
+        parent_subset_seed: int | None = None,
     ) -> None:
         if not sources:
             raise ValueError("sources must be non-empty")
@@ -332,6 +403,32 @@ class ParentPool:
         self.augment_d4 = bool(augment_d4)
         self.global_spin_flip = bool(global_spin_flip)
         self._cache: dict[Path, np.ndarray] = {}
+        capacities = [source.n_samples for source in self.sources]
+        total_available = sum(capacities)
+        if parent_limit is None:
+            target = total_available
+        else:
+            target = int(parent_limit)
+            if target < 1 or target > total_available:
+                raise ValueError(
+                    "parent_limit must lie between one and the total available "
+                    f"parent count ({total_available})"
+                )
+        counts = _balanced_counts(capacities, target)
+        subset_seed = seed if parent_subset_seed is None else int(parent_subset_seed)
+        self.parent_limit = target
+        self.parent_subset_seed = subset_seed
+        self._parent_indices: dict[Path, np.ndarray] = {}
+        for source, count in zip(self.sources, counts, strict=True):
+            source_rng = np.random.default_rng(
+                np.random.SeedSequence(
+                    [subset_seed, int(source.seed), int(source.chain)]
+                )
+            )
+            permutation = source_rng.permutation(source.n_samples)
+            self._parent_indices[source.path] = np.sort(
+                permutation[:count].astype(np.int64, copy=False)
+            )
 
     @property
     def loaded_source_keys(self) -> tuple[str, ...]:
@@ -340,6 +437,23 @@ class ParentPool:
             for source in self.sources
             if source.path in self._cache
         )
+
+    @property
+    def selected_parent_count(self) -> int:
+        """Number of parent frames eligible for sampling from this pool."""
+
+        return int(sum(len(indices) for indices in self._parent_indices.values()))
+
+    @property
+    def selected_parent_indices(self) -> dict[str, tuple[int, ...]]:
+        """Return an auditable copy of selected indices keyed by source identity."""
+
+        return {
+            source.source_key: tuple(
+                int(value) for value in self._parent_indices[source.path]
+            )
+            for source in self.sources
+        }
 
     def clear_cache(self) -> None:
         self._cache.clear()
@@ -436,7 +550,11 @@ class ParentPool:
         """Sample a microbatch at exactly one spatial size."""
         if batch_size < 1:
             raise ValueError("batch_size must be positive")
-        eligible = [source for source in self.sources if source.length >= crop_size]
+        eligible = [
+            source
+            for source in self.sources
+            if source.length >= crop_size and len(self._parent_indices[source.path]) > 0
+        ]
         if not eligible:
             raise ValueError(f"no parent source can provide crop_size={crop_size}")
 
@@ -444,7 +562,8 @@ class ParentPool:
         source_indices = self.rng.integers(0, len(eligible), size=batch_size)
         for source_index in source_indices:
             source = eligible[int(source_index)]
-            parent_index = int(self.rng.integers(0, source.n_samples))
+            allowed = self._parent_indices[source.path]
+            parent_index = int(allowed[int(self.rng.integers(0, len(allowed)))])
             crop, top, left, transform, flipped = self._make_crop(
                 source,
                 parent_index,
@@ -475,7 +594,7 @@ class ParentPool:
         if max_parents is not None and max_parents < 1:
             raise ValueError("max_parents must be positive when provided")
 
-        capacities = [source.n_samples for source in self.sources]
+        capacities = [len(self._parent_indices[source.path]) for source in self.sources]
         total_available = sum(capacities)
         target = total_available if max_parents is None else min(
             int(max_parents), total_available
@@ -486,8 +605,9 @@ class ParentPool:
         for source, count in zip(self.sources, counts, strict=True):
             if count == 0:
                 continue
+            allowed = self._parent_indices[source.path]
             parent_indices = np.sort(
-                rng.choice(source.n_samples, size=count, replace=False)
+                rng.choice(allowed, size=count, replace=False)
             )
             for parent_index_value in parent_indices:
                 parent_index = int(parent_index_value)

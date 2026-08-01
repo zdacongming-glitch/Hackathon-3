@@ -12,6 +12,7 @@ from critical_ising.stage1_data import (
     ParentPool,
     apply_d4,
     assert_disjoint_splits,
+    discover_configured_sources,
     discover_default_sources,
     inspect_parent_source,
     spins_to_tokens,
@@ -79,6 +80,40 @@ def test_default_discovery_splits_complete_parent_chains(tmp_path: Path) -> None
         for sources in splits.values()
         for source in sources
     )
+    assert_disjoint_splits(splits)
+
+
+def test_configured_discovery_keeps_runs_and_chains_disjoint(
+    tmp_path: Path,
+) -> None:
+    run_spec = {
+        "train": ("train_expanded", range(2), 100),
+        "val": ("val_expanded", range(2), 200),
+        "test": ("test_expanded", range(4), 300),
+    }
+    for _, (run, chains, seed_offset) in run_spec.items():
+        for chain in chains:
+            _write_parent(
+                _parent_path(tmp_path, run, chain),
+                chain=chain,
+                seed=seed_offset + chain,
+            )
+
+    splits = discover_configured_sources(
+        tmp_path,
+        {
+            split: [{"source_run": run, "chains": list(chains)}]
+            for split, (run, chains, _) in run_spec.items()
+        },
+        length=6,
+    )
+
+    assert [source.source_run for source in splits["train"]] == [
+        "train_expanded",
+        "train_expanded",
+    ]
+    assert [source.chain for source in splits["val"]] == [0, 1]
+    assert [source.chain for source in splits["test"]] == [0, 1, 2, 3]
     assert_disjoint_splits(splits)
 
 
@@ -175,3 +210,64 @@ def test_fixed_evaluation_crops_are_reproducible_and_chain_balanced(
     assert len(set(zip(first.source_keys, first.parent_indices, strict=True))) == 6
     assert np.all(first.top >= 0) and np.all(first.top <= 2)
     assert np.all(first.left >= 0) and np.all(first.left <= 2)
+
+
+def test_parent_limits_form_deterministic_chain_balanced_nested_subsets(
+    tmp_path: Path,
+) -> None:
+    sources = []
+    for chain in range(4):
+        path = _parent_path(tmp_path, "train_expanded", chain)
+        _write_parent(
+            path,
+            chain=chain,
+            seed=900 + chain,
+            n_samples=10,
+        )
+        sources.append(
+            inspect_parent_source(
+                path,
+                source_run="train_expanded",
+                split="train",
+            )
+        )
+
+    small = ParentPool(
+        sources,
+        seed=1,
+        parent_limit=8,
+        parent_subset_seed=314159,
+    )
+    large = ParentPool(
+        sources,
+        seed=2,
+        parent_limit=16,
+        parent_subset_seed=314159,
+    )
+    repeated = ParentPool(
+        sources,
+        seed=999,
+        parent_limit=8,
+        parent_subset_seed=314159,
+    )
+
+    assert small.selected_parent_count == 8
+    assert large.selected_parent_count == 16
+    assert small.selected_parent_indices == repeated.selected_parent_indices
+    assert set(len(values) for values in small.selected_parent_indices.values()) == {2}
+    assert set(len(values) for values in large.selected_parent_indices.values()) == {4}
+    for source_key, small_indices in small.selected_parent_indices.items():
+        assert set(small_indices).issubset(
+            large.selected_parent_indices[source_key]
+        )
+
+    sampled = small.sample_batch(batch_size=50, crop_size=4)
+    for source_key, parent_index in zip(
+        sampled.source_keys,
+        sampled.parent_indices,
+        strict=True,
+    ):
+        assert int(parent_index) in small.selected_parent_indices[source_key]
+
+    with pytest.raises(ValueError, match="total available parent count"):
+        ParentPool(sources, seed=3, parent_limit=41)

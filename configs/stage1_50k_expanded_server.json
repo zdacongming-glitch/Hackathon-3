@@ -1,0 +1,112 @@
+{
+  "seed": 271829,
+  "output_dir": "outputs/stage1_50k_expanded_nelbo_absorbing_lr1e4",
+  "data": {
+    "parent_length": 512,
+    "sources": {
+      "train": [
+        {
+          "source_run": "stage0_l512_train_expanded",
+          "chains": [0, 1, 2, 3, 4, 5, 6, 7]
+        }
+      ],
+      "val": [
+        {
+          "source_run": "stage0_l512_val_expanded",
+          "chains": [0, 1, 2, 3]
+        }
+      ],
+      "test": [
+        {
+          "source_run": "stage0_l512_test_expanded",
+          "chains": [0, 1, 2, 3]
+        }
+      ]
+    },
+    "train_parent_limit": 4096,
+    "train_parent_subset_seed": 314159,
+    "minimum_train_slow_ess": 1000.0,
+    "train_widths": [32, 48, 64],
+    "batch_size_by_width": {
+      "32": 4,
+      "48": 2,
+      "64": 1
+    }
+  },
+  "model": {
+    "n_layer": 4,
+    "n_head": 4,
+    "n_embd": 64,
+    "dropout": 0.05,
+    "bias": true,
+    "mlp_ratio": 4,
+    "rope_base": 10000.0
+  },
+  "training": {
+    "device": "auto",
+    "amp_dtype": "bfloat16",
+    "max_updates": 50000,
+    "gradient_accumulation_steps": 2,
+    "learning_rate": 0.0001,
+    "min_learning_rate": 0.00001,
+    "warmup_updates": 1000,
+    "betas": [0.9, 0.95],
+    "weight_decay": 0.01,
+    "grad_clip": 1.0,
+    "loss_objective": "nelbo",
+    "mask_conditioning": "sampled_t",
+    "mask_ratio_min": 0.2,
+    "mask_ratio_max": 1.0,
+    "force_all_mask_probability": 0.0,
+    "ensure_at_least_one": false,
+    "validation_interval": 500,
+    "validation_parent_count_by_width": {
+      "32": 128,
+      "48": 128,
+      "64": 128
+    },
+    "validation_t_grid": [0.3, 0.5, 0.7, 0.9],
+    "evaluation_checkpoint": "best",
+    "log_interval": 100,
+    "progress_bar": true
+  },
+  "sampling": {
+    "method": "absorbing_diffusion",
+    "steps": 16,
+    "temperature": 1.0,
+    "confidence_noise_scale": 1.0,
+    "time_schedule": "cosine",
+    "n_generated_by_width": {
+      "32": 1024,
+      "48": 1024,
+      "64": 1024
+    },
+    "batch_size_by_width": {
+      "32": 8,
+      "48": 4,
+      "64": 2
+    }
+  },
+  "evaluation": {
+    "reference_parent_count": 1024,
+    "patch_shuffle_repeats": 8,
+    "r_min": 2,
+    "r_max_fraction": 0.25,
+    "patch_tile_by_width": {
+      "32": 8,
+      "48": 12,
+      "64": 16
+    },
+    "forward_probe_widths": [96, 128],
+    "gate_thresholds": {
+      "max_energy_wasserstein": 0.10,
+      "max_magnetization_wasserstein": 0.10,
+      "max_abs_magnetization_wasserstein": 0.10,
+      "max_binder_absolute_error": 0.08,
+      "max_g_relative_l2": 0.10,
+      "max_g_connected_relative_l2": 0.12,
+      "max_g_axis_relative_l2": 0.15,
+      "max_g_diagonal_relative_l2": 0.15
+    }
+  }
+}
