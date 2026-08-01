@@ -20,7 +20,7 @@
 | 训练父组态 | 4,096，来自 8 条训练链 |
 | 模型 | 4-layer、4-head、embedding size 64 的双向 Transformer |
 | 位置编码 | axial 2D RoPE |
-| forward corruption | $t\sim\operatorname{Uniform}(0.2,1)$，逐格点独立 mask |
+| forward corruption | $t\sim U(0.2,1)$，逐格点独立 mask |
 | 训练目标 | sampled-$t$ 条件化的 $1/t$ 加权 NELBO |
 | 优化 | 50,000 updates，peak learning rate $10^{-4}$ |
 | 最终 checkpoint | validation-selected checkpoint，update 46,500 |
