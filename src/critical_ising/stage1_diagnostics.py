@@ -162,6 +162,22 @@ def _load_model(
     return model, metadata
 
 
+def _validation_loss_by_update(baseline_dir: Path) -> dict[int, float]:
+    """Read checkpoint-time validation losses from the baseline history."""
+
+    path = baseline_dir / "training_history.csv"
+    if not path.exists():
+        return {}
+    result: dict[int, float] = {}
+    with path.open("r", newline="", encoding="utf-8-sig") as handle:
+        for row in csv.DictReader(handle):
+            update = row.get("update", "")
+            loss = row.get("val_loss", "")
+            if update and loss:
+                result[int(update)] = float(loss)
+    return result
+
+
 def _sample_binary_logits(
     logits: torch.Tensor,
     *,
@@ -857,6 +873,19 @@ def _assessment(
             (row for row in checkpoint_rows if int(row["width"]) == width),
             key=lambda row: float(row["g_relative_l2"]),
         )
+        checkpoint_metrics = (
+            "g_relative_l2",
+            "g_connected_relative_l2",
+            "energy_wasserstein",
+            "magnetization_wasserstein",
+        )
+        checkpoint_best_by_metric = {
+            metric: min(
+                (row for row in checkpoint_rows if int(row["width"]) == width),
+                key=lambda row, metric=metric: float(row[metric]),
+            )["checkpoint"]
+            for metric in checkpoint_metrics
+        }
         ratios = {
             "best_step_to_primary_g_ratio": (
                 float(best_step["g_relative_l2"]) / baseline
@@ -887,7 +916,11 @@ def _assessment(
             "primary_g_relative_l2": baseline,
             "best_sampler_steps": int(best_step["steps"]),
             "best_refinement_iterations": int(best_refinement["iterations"]),
-            "physical_best_checkpoint": checkpoint_best["checkpoint"],
+            "raw_g_best_checkpoint": checkpoint_best["checkpoint"],
+            "checkpoint_best_by_metric": checkpoint_best_by_metric,
+            "checkpoint_metric_conflict": (
+                len(set(checkpoint_best_by_metric.values())) > 1
+            ),
             **ratios,
             "preliminary_diagnosis": diagnosis,
         }
@@ -921,7 +954,7 @@ def _render_report(result: Mapping[str, Any]) -> str:
         "",
         "## Preliminary decomposition",
         "",
-        "| Width | Primary G error | Best sampler steps | Best refinement | Physical-best checkpoint | Preliminary reading |",
+        "| Width | Primary G error | Best sampler steps | Best refinement | Raw-G-best checkpoint | Preliminary reading |",
         "|---:|---:|---:|---:|:---|:---|",
     ]
     for width, item in result["assessment"]["by_width"].items():
@@ -931,7 +964,7 @@ def _render_report(result: Mapping[str, Any]) -> str:
                 error=item["primary_g_relative_l2"],
                 steps=item["best_sampler_steps"],
                 refine=item["best_refinement_iterations"],
-                checkpoint=item["physical_best_checkpoint"],
+                checkpoint=item["raw_g_best_checkpoint"],
                 reading=item["preliminary_diagnosis"],
             )
         )
@@ -1041,6 +1074,7 @@ def run_stage1_diagnostics(
     if "checkpoint_best.pt" not in checkpoint_files:
         raise ValueError("checkpoint_files must include checkpoint_best.pt")
 
+    validation_loss_by_update = _validation_loss_by_update(baseline_dir)
     references: dict[int, np.ndarray] = {}
     for width in widths:
         reference_path = baseline_dir / f"reference_crops_W{width}.npz"
@@ -1059,6 +1093,11 @@ def run_stage1_diagnostics(
         baseline_dir / "checkpoint_best.pt",
         device,
     )
+    if best_metadata["update"] in validation_loss_by_update:
+        best_metadata["val_loss"] = validation_loss_by_update[
+            best_metadata["update"]
+        ]
+        best_metadata["val_loss_source"] = "training_history.csv"
     checkpoint_metadata: dict[str, Any] = {
         "checkpoint_best.pt": best_metadata
     }
@@ -1295,6 +1334,11 @@ def run_stage1_diagnostics(
             if checkpoint_file == "checkpoint_best.pt":
                 continue
             model, metadata = _load_model(baseline_dir / checkpoint_file, device)
+            if metadata["update"] in validation_loss_by_update:
+                metadata["val_loss"] = validation_loss_by_update[
+                    metadata["update"]
+                ]
+                metadata["val_loss_source"] = "training_history.csv"
             checkpoint_metadata[checkpoint_file] = metadata
             for width in widths:
                 generated, _ = _generate_samples(

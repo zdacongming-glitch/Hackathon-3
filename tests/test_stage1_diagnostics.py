@@ -135,6 +135,10 @@ def test_end_to_end_diagnostic_writes_isolated_outputs(tmp_path) -> None:
         size=(4, 4, 4),
     )
     np.savez_compressed(baseline / "reference_crops_W4.npz", spins=reference)
+    (baseline / "training_history.csv").write_text(
+        "update,val_loss\n10,0.6\n12,0.61\n",
+        encoding="utf-8",
+    )
     output = tmp_path / "diagnostics"
     config = {
         "seed": 9,
@@ -168,3 +172,12 @@ def test_end_to_end_diagnostic_writes_isolated_outputs(tmp_path) -> None:
     assert len(result["sampler_steps"]) == 2
     assert len(result["checkpoint_comparison"]) == 2
     assert len(result["state_distribution_probe"]) == 3
+    final_row = next(
+        row
+        for row in result["checkpoint_comparison"]
+        if row["checkpoint"] == "checkpoint_final.pt"
+    )
+    assert final_row["checkpoint_val_loss"] == 0.61
+    assessment = result["assessment"]["by_width"]["4"]
+    assert "raw_g_best_checkpoint" in assessment
+    assert "checkpoint_best_by_metric" in assessment
