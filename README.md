@@ -93,7 +93,7 @@ python -m pip install -e ".[dev]"
 `stage0_local.json` 是 RTX 4070 笔记本配套 CPU 可以承担的本地参考配置：
 
 - 温度：高温 $\beta=0.30$ 与精确临界点 $\beta_c$；
-- 尺寸：$L=32,64,128,256,512$；
+- 尺寸： $L=32,64,128,256,512$ ；
 - 每个条件 4 条独立链；
 - 每链 256 个保存样本；
 - 50 个 sweep-equivalent burn-in；
