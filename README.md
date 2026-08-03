@@ -20,6 +20,12 @@
 
 Stage 2 不重新训练，也不修改 Stage 1 的逐 spin 表示、模型权重、原始 axial 2D RoPE 或 64-step absorbing sampler。它先以 $W=64$ 为训练分布内正控制，再直接生成 $W=96,128$ 的 pilot；资源允许时继续到 $W=192,256$，以获得相对预设 $R_{seen}=32$ 的非空未见距离区间。
 
+确认性实验已经完成。$W=64$ 正控制的短程 $G_c(r)$ relative-$L_2$ error 为 0.0181，接近 MC-vs-MC 的 0.0164；但在真正具有未见距离尾部的 $W=192,256$ 上，模型尾部误差分别为 0.9715 和 0.3764，显著高于 MC-vs-MC 的 0.0721 和 0.0144。模型尾部指数也没有保持临界 Ising 的理论标度。因此，冻结 baseline 可以在更大 token grid 上执行，但没有实现可靠的临界长程 context 外推。
+
+![Stage 2 direct context extrapolation summary](results/stage2_direct_context_extrapolation/figures/stage2_width_summary.png)
+
+完整设置、精确 CSV/JSON、关键关联图和解释边界见 [`results/stage2_direct_context_extrapolation/`](results/stage2_direct_context_extrapolation/README.md)。
+
 先运行小规模可行性 pilot：
 
 ```bash
