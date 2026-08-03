@@ -6,7 +6,7 @@
 
 最新正式 baseline 训练 50,000 updates，并使用 validation-selected checkpoint（update 46,500）和 64-step absorbing sampler。每个训练宽度由 4 个 sampling seeds 共生成 1,024 个样本，并与 1,024 个独立 Monte Carlo reference crops 比较。
 
-| W | G(r) rel-L₂ | connected G_c(r) rel-L₂ | Energy W1 | Gate |
+| $W$ | $G(r)$ rel-$L_2$ | connected $G_c(r)$ rel-$L_2$ | Energy W1 | Gate |
 |---:|---:|---:|---:|:---:|
 | 32 | 0.0194 | 0.0198 | 0.0120 | PASS |
 | 48 | 0.0380 | 0.0385 | 0.0157 | PASS |
@@ -18,9 +18,9 @@
 
 ## Stage 2：冻结 baseline 的直接 context 外推
 
-Stage 2 不重新训练，也不修改 Stage 1 的逐 spin 表示、模型权重、原始 axial 2D RoPE 或 64-step absorbing sampler。它先以 W = 64 为训练分布内正控制，再直接生成 W = 96、128 的 pilot；资源允许时继续到 W = 192、256，以获得相对预设 R_seen = 32 的非空未见距离区间。
+Stage 2 不重新训练，也不修改 Stage 1 的逐 spin 表示、模型权重、原始 axial 2D RoPE 或 64-step absorbing sampler。它先以 $W=64$ 为训练分布内正控制，再直接生成 $W=96,128$ 的 pilot；资源允许时继续到 $W=192,256$，以获得相对预设 $R_{seen}=32$ 的非空未见距离区间。
 
-确认性实验已经完成。W = 64 正控制的短程 G_c(r) relative-L₂ error 为 0.0181，接近 MC-vs-MC 的 0.0164；但在真正具有未见距离尾部的 W = 192、256 上，模型尾部误差分别为 0.9715 和 0.3764，显著高于 MC-vs-MC 的 0.0721 和 0.0144。模型尾部指数也没有保持临界 Ising 的理论标度。因此，冻结 baseline 可以在更大 token grid 上执行，但没有实现可靠的临界长程 context 外推。
+确认性实验已经完成。$W=64$ 正控制的短程 $G_c(r)$ relative-$L_2$ error 为 0.0181，接近 MC-vs-MC 的 0.0164；但在真正具有未见距离尾部的 $W=192,256$ 上，模型尾部误差分别为 0.9715 和 0.3764，显著高于 MC-vs-MC 的 0.0721 和 0.0144。模型尾部指数也没有保持临界 Ising 的理论标度。因此，冻结 baseline 可以在更大 token grid 上执行，但没有实现可靠的临界长程 context 外推。
 
 ![Stage 2 direct context extrapolation summary](results/stage2_direct_context_extrapolation/figures/stage2_width_summary.png)
 
@@ -42,7 +42,7 @@ python scripts/run_stage2_context_extrapolation.py \
   --checkpoint outputs/stage1_50k_expanded_nelbo_absorbing_lr1e4/checkpoint_best.pt
 ```
 
-程序分别记录 OOM/耗时/显存等工程结果与 G(r)、G_c(r)、尾部指数、低波数结构因子等物理结果，并以独立 MC-vs-MC 作为自然误差基线。W = 96、128 在保守定义下主要是工程与过渡探针，不能单独包装成确认性长程外推。完整定义、输出和本地 smoke 命令见 [`STAGE2_PROTOCOL.md`](STAGE2_PROTOCOL.md)。
+程序分别记录 OOM/耗时/显存等工程结果与 $G(r)$、$G_c(r)$、尾部指数、低波数结构因子等物理结果，并以独立 MC-vs-MC 作为自然误差基线。$W=96,128$ 在保守定义下主要是工程与过渡探针，不能单独包装成确认性长程外推。完整定义、输出和本地 smoke 命令见 [`STAGE2_PROTOCOL.md`](STAGE2_PROTOCOL.md)。
 
 ## Stage 0 的目标
 
@@ -50,10 +50,10 @@ python scripts/run_stage2_context_extrapolation.py \
 - 先用不保存样本的短适应期估计平均 cluster size，再冻结固定的 cluster-step 采样间隔；
 - 用“cluster steps × 平均 cluster size ÷ 格点数”报告可跨尺寸比较的 sweep-equivalent 时间；
 - 计算能量、磁化、Binder 累积量、susceptibility、两点关联、结构因子、二阶矩关联长度和局部 Gibbs 校准；
-- 对 4 × 4 周期格点枚举全部 2¹⁶ 个状态，并将 Wolff 样本与精确 Gibbs 期望比较；
+- 对 $4\times4$ 周期格点枚举全部 $2^{16}$ 个状态，并将 Wolff 样本与精确 Gibbs 期望比较；
 - 估计 integrated autocorrelation time 和 effective sample size；
 - 保存每条链的样本、逐链统计量、聚合曲线和论文质量图；
-- 用精确临界能量、G(0) = 1、局部 Gibbs 条件概率等进行 sanity checks。
+- 用精确临界能量、$G(0)=1$、局部 Gibbs 条件概率等进行 sanity checks。
 
 ## 为什么本机可以运行
 
@@ -130,8 +130,8 @@ python -m pip install -e ".[dev]"
 
 `stage0_local.json` 是 RTX 4070 笔记本配套 CPU 可以承担的本地参考配置：
 
-- 温度：高温 β = 0.30 与精确临界点 β_c；
-- 尺寸：L = 32、64、128、256、512；
+- 温度：高温 $\beta=0.30$ 与精确临界点 $\beta_c$；
+- 尺寸： $L=32,64,128,256,512$ ；
 - 每个条件 4 条独立链；
 - 每链 256 个保存样本；
 - 50 个 sweep-equivalent burn-in；
@@ -139,7 +139,7 @@ python -m pip install -e ".[dev]"
 
 这足以建立 Stage 0 管线和初步误差基线，但不自动等于发表级有效样本量。是否增加链长应根据实际 IAT、ESS 和关联尾部误差决定。
 
-`stage0_l512_extension.json` 是顺序追加配置：只有当本地 pilot 的临界 L = 512 最慢可观测量 ESS 未达到门槛时才运行。它不改变通过条件，只增加该条件的链长和固定采样间隔。
+`stage0_l512_extension.json` 是顺序追加配置：只有当本地 pilot 的临界 $L=512$ 最慢可观测量 ESS 未达到门槛时才运行。它不改变通过条件，只增加该条件的链长和固定采样间隔。
 
 ## 输出
 
