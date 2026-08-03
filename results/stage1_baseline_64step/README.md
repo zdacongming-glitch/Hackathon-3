@@ -8,7 +8,7 @@
 - 模型训练 50,000 updates；validation NELBO 最优 checkpoint 位于 update 46,500，并用于最终评估。
 - 生成器采用 64-step absorbing diffusion；每个宽度使用 4 个 sampling seeds，每个 seed 生成 256 个样本，共 1,024 个模型样本。
 - 每个宽度使用 1,024 个独立 Monte Carlo crops 作为最终参考分布。
-- 最终 pooled $G(r)$ relative-$L_2$ error 为 0.0194、0.0380 和 0.0404，分别对应 $W=32,48,64$。
+- 最终 pooled $G(r)$ relative $L_2$ error 为 0.0194、0.0380 和 0.0404，分别对应 $W=32,48,64$。
 - 固定 checkpoint 的 sampler-step 诊断显示，将反向采样从 16 steps 增加至 64 steps 会显著改善 $G(r)$；这支持“早期 baseline 的主要瓶颈是反向采样器”这一判断。
 
 ## 实验设置
@@ -21,7 +21,7 @@
 | 模型 | 4-layer、4-head、embedding size 64 的双向 Transformer |
 | 位置编码 | axial 2D RoPE |
 | forward corruption | $t\sim U(0.2,1)$，逐格点独立 mask |
-| 训练目标 | sampled-$t$ 条件化的 $1/t$ 加权 NELBO |
+| 训练目标 | sampled $t$ 条件化的 $1/t$ 加权 NELBO |
 | 优化 | 50,000 updates，peak learning rate $10^{-4}$ |
 | 最终 checkpoint | validation-selected checkpoint，update 46,500 |
 | 反向采样 | 64-step cosine-schedule absorbing diffusion |
@@ -32,7 +32,7 @@
 
 ## Pooled 评估结果
 
-| $W$ | Energy W1 | signed $m$ W1 | $\lvert m \rvert$ W1 | Binder error | $G$ rel-$L_2$ | $G_c$ rel-$L_2$ | axis $G$ | diagonal $G$ | MC-vs-MC $G$ | Gate |
+| $W$ | Energy W1 | signed $m$ W1 | $\lvert m \rvert$ W1 | Binder error | $G$ rel. $L_2$ | $G_c$ rel. $L_2$ | axis $G$ | diagonal $G$ | MC-vs-MC $G$ | Gate |
 |---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|:---:|
 | 32 | 0.0120 | 0.0455 | 0.0439 | 0.0440 | 0.0194 | 0.0198 | 0.0183 | 0.0380 | 0.0016 | PASS |
 | 48 | 0.0157 | 0.0384 | 0.0382 | 0.0388 | 0.0380 | 0.0385 | 0.0399 | 0.0535 | 0.0170 | PASS |
