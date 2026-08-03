@@ -1,0 +1,32 @@
+{
+  "seed": 314159,
+  "output_dir": "outputs/stage2_smoke",
+  "stage1_config": "configs/stage1_smoke.json",
+  "evaluation": {
+    "test_widths": [12, 16, 24],
+    "n_generated_by_width": {
+      "12": 4,
+      "16": 4,
+      "24": 4
+    },
+    "batch_size_by_width": {
+      "12": 2,
+      "16": 1,
+      "24": 1
+    },
+    "reference_parent_count_by_width": {
+      "12": 4,
+      "16": 4,
+      "24": 4
+    },
+    "r_min": 1,
+    "r_seen": 3,
+    "tail_max_fraction": 0.25,
+    "low_k_max_index": 3,
+    "seed_repeats": 2,
+    "seed_stride": 1000003,
+    "continue_after_oom": false,
+    "configuration_examples": 2,
+    "progress_bar": true
+  }
+}

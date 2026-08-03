@@ -1,6 +1,6 @@
 # Critical Ising Scale Extrapolation
 
-本目录保存 Hackathon 3 项目的全部代码。当前已完成 **Stage 0：可信的二维 Ising Monte Carlo 参考分布**，并实现 **Stage 1：双向掩码 Transformer 生成基线**。Stage 1 的数据划分、模型、物理指标和门禁定义见 `STAGE1_PROTOCOL.md`。
+本目录保存 Hackathon 3 项目的全部代码。当前已完成 **Stage 0：可信的二维 Ising Monte Carlo 参考分布**、**Stage 1：双向掩码 Transformer 生成基线**，并实现 **Stage 2：冻结 Stage 1 的中立直接 context 外推检验**。协议分别见 `STAGE1_PROTOCOL.md` 和 [`STAGE2_PROTOCOL.md`](STAGE2_PROTOCOL.md)。
 
 ## Latest Stage 1 baseline：64-step absorbing diffusion
 
@@ -15,6 +15,28 @@
 ![Stage 1 W=64 correlation diagnostic](results/stage1_baseline_64step/figures/correlation_W64.png)
 
 结果说明 64-step sampler 已能在训练尺度内恢复接近临界 Monte Carlo 参考分布的两点关联结构，但尚不能证明模型具备训练窗口之外的尺度外推能力。完整设置、图像、逐 seed 指标和解释边界见 [`results/stage1_baseline_64step/`](results/stage1_baseline_64step/README.md)。
+
+## Stage 2：冻结 baseline 的直接 context 外推
+
+Stage 2 不重新训练，也不修改 Stage 1 的逐 spin 表示、模型权重、原始 axial 2D RoPE 或 64-step absorbing sampler。它先以 $W=64$ 为训练分布内正控制，再直接生成 $W=96,128$ 的 pilot；资源允许时继续到 $W=192,256$，以获得相对预设 $R_{seen}=32$ 的非空未见距离区间。
+
+先运行小规模可行性 pilot：
+
+```bash
+python scripts/run_stage2_context_extrapolation.py \
+  --config configs/stage2_direct_context_pilot.json \
+  --checkpoint outputs/stage1_50k_expanded_nelbo_absorbing_lr1e4/checkpoint_best.pt
+```
+
+pilot 通过后再运行确认性配置：
+
+```bash
+python scripts/run_stage2_context_extrapolation.py \
+  --config configs/stage2_direct_context_confirmatory.json \
+  --checkpoint outputs/stage1_50k_expanded_nelbo_absorbing_lr1e4/checkpoint_best.pt
+```
+
+程序分别记录 OOM/耗时/显存等工程结果与 $G(r)$、$G_c(r)$、尾部指数、低波数结构因子等物理结果，并以独立 MC-vs-MC 作为自然误差基线。$W=96,128$ 在保守定义下主要是工程与过渡探针，不能单独包装成确认性长程外推。完整定义、输出和本地 smoke 命令见 [`STAGE2_PROTOCOL.md`](STAGE2_PROTOCOL.md)。
 
 ## Stage 0 的目标
 
@@ -40,12 +62,17 @@ critical_ising_scale_extrapolation/
 ├── configs/
 │   ├── stage0_smoke.json
 │   ├── stage0_local.json
-│   └── stage0_l512_extension.json
+│   ├── stage0_l512_extension.json
+│   ├── stage1_50k_expanded_server.json
+│   ├── stage2_direct_context_pilot.json
+│   └── stage2_direct_context_confirmatory.json
 ├── scripts/
 │   ├── check_local_feasibility.py
 │   ├── audit_stage0.py
 │   ├── run_stage0.py
-│   └── validate_crops.py
+│   ├── validate_crops.py
+│   ├── run_stage1.py
+│   └── run_stage2_context_extrapolation.py
 ├── src/critical_ising/
 │   ├── wolff.py
 │   ├── exact.py
@@ -53,9 +80,14 @@ critical_ising_scale_extrapolation/
 │   ├── diagnostics.py
 │   ├── crops.py
 │   ├── plotting.py
-│   └── pipeline.py
+│   ├── pipeline.py
+│   ├── stage1_pipeline.py
+│   ├── stage2_metrics.py
+│   └── stage2_pipeline.py
 ├── tests/
 ├── outputs/                 # 运行时生成，默认不纳入 Git
+├── STAGE1_PROTOCOL.md
+├── STAGE2_PROTOCOL.md
 ├── pyproject.toml
 └── requirements-stage0.txt
 ```
