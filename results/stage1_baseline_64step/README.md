@@ -68,7 +68,7 @@
 
 ## 如何解释当前 baseline
 
-当前结果表明，Transformer 条件模型与 64-step absorbing sampler 的组合能够在训练宽度内生成接近临界 Monte Carlo 参考分布的样本。与早期 16-step 采样结果相比，$G(r)$ 的恢复有数量级层面的改善，因此不能把早期失败简单归因于 Transformer 没有学到长程结构。
+当前结果表明，Transformer 条件模型与 64-step absorbing sampler 的组合能够在训练宽度内生成接近临界 Monte Carlo 参考分布的样本。与早期 16-step 采样结果相比， $G(r)$ 的恢复有数量级层面的改善，因此不能把早期失败简单归因于 Transformer 没有学到长程结构。
 
 但这仍然只是 Stage 1 的训练尺度内 baseline：
 

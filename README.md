@@ -42,7 +42,7 @@ python scripts/run_stage2_context_extrapolation.py \
   --checkpoint outputs/stage1_50k_expanded_nelbo_absorbing_lr1e4/checkpoint_best.pt
 ```
 
-程序分别记录 OOM/耗时/显存等工程结果与 $G(r)$、  $G_c(r)$、尾部指数、低波数结构因子等物理结果，并以独立 MC-vs-MC 作为自然误差基线。 $W=96,128$ 在保守定义下主要是工程与过渡探针，不能单独包装成确认性长程外推。完整定义、输出和本地 smoke 命令见 [`STAGE2_PROTOCOL.md`](STAGE2_PROTOCOL.md)。
+程序分别记录 OOM/耗时/显存等工程结果与 $G(r)$、 $G_c(r)$、尾部指数、低波数结构因子等物理结果，并以独立 MC-vs-MC 作为自然误差基线。 $W=96,128$ 在保守定义下主要是工程与过渡探针，不能单独包装成确认性长程外推。完整定义、输出和本地 smoke 命令见 [`STAGE2_PROTOCOL.md`](STAGE2_PROTOCOL.md)。
 
 ## Stage 0 的目标
 
