@@ -32,9 +32,10 @@ Stage 1 was trained at $W=32,48,64$. Stage 2 uses two phases:
 The predeclared reliable training radius is $R_{seen}=32$. For width $W$, the confirmatory tail is
 
 $$
-\mathcal{R}_{tail}
-=
-\{r:R_{seen}<r\le\lfloor W/4\rfloor\}.
+r \in R_{\mathrm{tail}}
+\quad\Longleftrightarrow\quad
+R_{\mathrm{seen}} < r
+\leq \left\lfloor \frac{W}{4} \right\rfloor.
 $$
 
 Consequently, $W=96$ and $W=128$ are useful engineering and transition probes but do not provide a nonempty conservative tail under this definition. The first confirmatory widths are $W=192$ and $W=256$. The code labels an empty interval as unavailable instead of treating short-range agreement as proof of context extrapolation.

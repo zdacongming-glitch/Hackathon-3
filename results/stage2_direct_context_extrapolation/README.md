@@ -37,8 +37,9 @@
 Stage 1 的保守可靠半径设为 $R_{seen}=32$。宽度为 $W$ 时，Stage 2 的 confirmatory tail 定义为：
 
 $$
-\mathcal{R}_{tail} =
-\{r:32<r\le\lfloor W/4\rfloor\}.
+r \in R_{\mathrm{tail}}
+\quad\Longleftrightarrow\quad
+32 < r \leq \left\lfloor \frac{W}{4} \right\rfloor.
 $$
 
 因此，$W=64,96,128$ 没有非空的 confirmatory tail；它们分别承担训练尺度内正控制和过渡尺寸探针的角色。只有 $W=192,256$ 可以直接回答预先注册的“训练窗口之外长程关联是否保持”这一问题。
