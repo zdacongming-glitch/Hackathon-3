@@ -20,7 +20,7 @@
 
 Stage 2 不重新训练，也不修改 Stage 1 的逐 spin 表示、模型权重、原始 axial 2D RoPE 或 64-step absorbing sampler。它先以 $W=64$ 为训练分布内正控制，再直接生成 $W=96,128$ 的 pilot；资源允许时继续到 $W=192,256$，以获得相对预设 $R_{seen}=32$ 的非空未见距离区间。
 
-确认性实验已经完成。$W=64$ 正控制的短程 $G_c(r)$ relative $L_2$ error 为 0.0181，接近 MC-vs-MC 的 0.0164；但在真正具有未见距离尾部的 $W=192,256$ 上，模型尾部误差分别为 0.9715 和 0.3764，显著高于 MC-vs-MC 的 0.0721 和 0.0144。模型尾部指数也没有保持临界 Ising 的理论标度。因此，冻结 baseline 可以在更大 token grid 上执行，但没有实现可靠的临界长程 context 外推。
+确认性实验已经完成。 $W=64$ 正控制的短程 $G_c(r)$ relative $L_2$ error 为 0.0181，接近 MC-vs-MC 的 0.0164；但在真正具有未见距离尾部的 $W=192,256$ 上，模型尾部误差分别为 0.9715 和 0.3764，显著高于 MC-vs-MC 的 0.0721 和 0.0144。模型尾部指数也没有保持临界 Ising 的理论标度。因此，冻结 baseline 可以在更大 token grid 上执行，但没有实现可靠的临界长程 context 外推。
 
 ![Stage 2 direct context extrapolation summary](results/stage2_direct_context_extrapolation/figures/stage2_width_summary.png)
 
@@ -42,7 +42,7 @@ python scripts/run_stage2_context_extrapolation.py \
   --checkpoint outputs/stage1_50k_expanded_nelbo_absorbing_lr1e4/checkpoint_best.pt
 ```
 
-程序分别记录 OOM/耗时/显存等工程结果与 $G(r)$、$G_c(r)$、尾部指数、低波数结构因子等物理结果，并以独立 MC-vs-MC 作为自然误差基线。$W=96,128$ 在保守定义下主要是工程与过渡探针，不能单独包装成确认性长程外推。完整定义、输出和本地 smoke 命令见 [`STAGE2_PROTOCOL.md`](STAGE2_PROTOCOL.md)。
+程序分别记录 OOM/耗时/显存等工程结果与 $G(r)$、  $G_c(r)$、尾部指数、低波数结构因子等物理结果，并以独立 MC-vs-MC 作为自然误差基线。 $W=96,128$ 在保守定义下主要是工程与过渡探针，不能单独包装成确认性长程外推。完整定义、输出和本地 smoke 命令见 [`STAGE2_PROTOCOL.md`](STAGE2_PROTOCOL.md)。
 
 ## Stage 0 的目标
 
@@ -53,7 +53,7 @@ python scripts/run_stage2_context_extrapolation.py \
 - 对 $4\times4$ 周期格点枚举全部 $2^{16}$ 个状态，并将 Wolff 样本与精确 Gibbs 期望比较；
 - 估计 integrated autocorrelation time 和 effective sample size；
 - 保存每条链的样本、逐链统计量、聚合曲线和论文质量图；
-- 用精确临界能量、$G(0)=1$、局部 Gibbs 条件概率等进行 sanity checks。
+- 用精确临界能量、 $G(0)=1$、局部 Gibbs 条件概率等进行 sanity checks。
 
 ## 为什么本机可以运行
 
