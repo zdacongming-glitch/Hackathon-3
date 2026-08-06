@@ -1,0 +1,29 @@
+{
+  "seed": 271829,
+  "output_dir": "outputs/stage2_direct_context_w128",
+  "stage1_config": "configs/stage1_50k_expanded_server.json",
+  "evaluation": {
+    "test_widths": [64, 128],
+    "n_generated_by_width": {
+      "64": 256,
+      "128": 256
+    },
+    "batch_size_by_width": {
+      "64": 2,
+      "128": 1
+    },
+    "reference_parent_count_by_width": {
+      "64": 256,
+      "128": 256
+    },
+    "r_min": 2,
+    "r_seen": 32,
+    "tail_max_fraction": 0.25,
+    "low_k_max_index": 4,
+    "seed_repeats": 4,
+    "seed_stride": 1000003,
+    "continue_after_oom": false,
+    "configuration_examples": 4,
+    "progress_bar": true
+  }
+}

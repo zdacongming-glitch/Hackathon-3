@@ -22,11 +22,12 @@ Stage 2 creates no optimizer and performs no training or fine-tuning. It does no
 
 ## Widths and the unseen-distance interval
 
-Stage 1 was trained at $W=32,48,64$. Stage 2 uses two phases:
+Stage 1 was trained at $W=32,48,64$. Stage 2 provides three evaluation configurations:
 
 | Phase | Widths | Purpose |
 |---|---|---|
 | Feasibility pilot | $64,96,128$ | Check the in-distribution control, execution, memory, time, and initial degradation |
+| Twofold-size comparison | $64,128$ | Reproduce the positive control and isolate the direct $64\rightarrow128$ comparison with the same frozen protocol |
 | Confirmatory run | $64,96,128,192,256$ | Add widths with a nonempty conservative unseen-distance interval |
 
 The predeclared reliable training radius is $R_{seen}=32$. For width $W$, the confirmatory tail is
@@ -83,6 +84,16 @@ python scripts/run_stage2_context_extrapolation.py \
   --config configs/stage2_direct_context_pilot.json \
   --checkpoint outputs/stage1_50k_expanded_nelbo_absorbing_lr1e4/checkpoint_best.pt
 ```
+
+To reproduce only the direct twofold linear-size comparison, without rerunning the larger widths:
+
+```bash
+python scripts/run_stage2_context_extrapolation.py \
+  --config configs/stage2_direct_context_w128.json \
+  --checkpoint outputs/stage1_50k_expanded_nelbo_absorbing_lr1e4/checkpoint_best.pt
+```
+
+This comparison uses the same seed structure, sample counts, MC controls, checkpoint, and sampler as the confirmatory run. It is a computational subset of the existing protocol, not a target-size retraining or post-result hyperparameter search. Because $W/4=R_{seen}=32$ at $W=128$, it has no nonempty predeclared unseen-distance tail; it tests whether local and transition-range statistics remain stable when the linear context is doubled.
 
 Only after the pilot establishes a feasible width and batch size should the predeclared confirmatory configuration be run:
 

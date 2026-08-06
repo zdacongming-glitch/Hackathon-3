@@ -72,6 +72,18 @@ $$
 
 在 $W=64$ 时，同一个冻结 checkpoint 与 sampler 在训练尺度内仍能恢复 MC 关联结构，因此大尺寸退化不能简单归因于 checkpoint 读取或评估代码失效。
 
+### 两倍线性尺寸对照：W = 128
+
+![Stage 2 correlation at W=128](figures/stage2_correlation_W128.png)
+
+$W=128$ 使用与其他宽度完全相同的冻结 checkpoint、64-step sampler、四个 sampling seeds、256 个生成样本和 256 个独立 MC reference。模型的短程 $G_c(r)$ relative $L_2$ error 为 0.4198，而 MC-vs-MC 为 0.0083；low-$k$ structure-factor relative $L_2$ error 为 0.3539。这说明从最大训练宽度 64 直接扩大到 128 时，模型已经发生明显分布漂移。
+
+由于此时 $\lfloor W/4\rfloor=32=R_{seen}$，预先定义的未见距离尾部为空。因此，这一结果是严格的两倍尺寸过渡探针，可以用于和其他 $64\rightarrow128$ 实现做同尺度比较，但不能单独声称已经检验了 $r>32$ 的确认性长程外推。
+
+### W = 128 代表性 configuration
+
+![Stage 2 configurations at W=128](figures/stage2_configurations_W128.png)
+
 ### 真正的未见距离检验：W = 192
 
 ![Stage 2 correlation at W=192](figures/stage2_correlation_W192.png)
@@ -99,6 +111,14 @@ configuration 图只用于直观检查，主要科学判断仍基于 $G_c(r)$、
 ## 复现
 
 在准备好 Stage 0 test data 与 Stage 1 checkpoint 的服务器环境中运行：
+
+```bash
+python scripts/run_stage2_context_extrapolation.py \
+  --config configs/stage2_direct_context_w128.json \
+  --checkpoint outputs/stage1_50k_expanded_nelbo_absorbing_lr1e4/checkpoint_best.pt
+```
+
+以上命令只复现 $W=64$ 正控制和 $W=128$ 两倍尺寸对照。完整 confirmatory run 使用：
 
 ```bash
 python scripts/run_stage2_context_extrapolation.py \

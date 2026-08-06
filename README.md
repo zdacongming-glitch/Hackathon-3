@@ -24,6 +24,10 @@ Stage 2 不重新训练，也不修改 Stage 1 的逐 spin 表示、模型权重
 
 ![Stage 2 direct context extrapolation summary](results/stage2_direct_context_extrapolation/figures/stage2_width_summary.png)
 
+为便于和“最大训练宽度 64、测试宽度 128”的其他实现做同尺度比较，仓库同时提供专门的 $W=64\rightarrow128$ 复现配置。该配置不重新训练或调参，只从原 confirmatory protocol 中抽取 $W=64$ 正控制与 $W=128$ 两倍线性尺寸测试。已有正式结果中， $W=128$ 的短程 $G_c(r)$ relative $L_2$ error 为 0.4198，而独立 MC-vs-MC 基线为 0.0083。
+
+![Stage 2 correlation at W=128](results/stage2_direct_context_extrapolation/figures/stage2_correlation_W128.png)
+
 完整设置、精确 CSV/JSON、关键关联图和解释边界见 [`results/stage2_direct_context_extrapolation/`](results/stage2_direct_context_extrapolation/README.md)。
 
 先运行小规模可行性 pilot：
@@ -39,6 +43,14 @@ pilot 通过后再运行确认性配置：
 ```bash
 python scripts/run_stage2_context_extrapolation.py \
   --config configs/stage2_direct_context_confirmatory.json \
+  --checkpoint outputs/stage1_50k_expanded_nelbo_absorbing_lr1e4/checkpoint_best.pt
+```
+
+如果只需要复现两倍线性尺寸的 $W=64\rightarrow128$ 公平对照，可运行：
+
+```bash
+python scripts/run_stage2_context_extrapolation.py \
+  --config configs/stage2_direct_context_w128.json \
   --checkpoint outputs/stage1_50k_expanded_nelbo_absorbing_lr1e4/checkpoint_best.pt
 ```
 
@@ -71,6 +83,7 @@ critical_ising_scale_extrapolation/
 │   ├── stage0_l512_extension.json
 │   ├── stage1_50k_expanded_server.json
 │   ├── stage2_direct_context_pilot.json
+│   ├── stage2_direct_context_w128.json
 │   └── stage2_direct_context_confirmatory.json
 ├── scripts/
 │   ├── check_local_feasibility.py
