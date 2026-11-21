@@ -58,6 +58,8 @@ python scripts/run_stage2_context_extrapolation.py \
 
 ## Stage 3：多尺寸训练与空间 RoPE 外推
 
+首次正式本地运行已完成，覆盖训练内五个尺寸和外推尺寸 128。关键图、误差表和复现命令见 [Stage 3 结果](results/stage3_multiscale/README.md)。
+
 Stage 3 沿用 Stage 1 的逐自旋 masked Transformer、NELBO 和 absorbing sampler。训练宽度为 32、48、64、80、96，空间 RoPE 的坐标乘数为 0.3。见过的宽度以 0.3 从全 MASK 生成，与验证集 MC 裁剪比较。宽度 128、256 以 1.0 生成，与独立测试链的 MC 裁剪比较。每种条件另有一组独立 MC 作为误差参照。
 
 空间坐标与频率相乘的写法，以及固定空间频率底数 32，来自 [nanoinfra 的 preview 空间 RoPE](https://github.com/suning-git/nanoinfra/blob/13f7b5ee3612bfade685762d20e3eee1e1a7070d/exemplars/nano_world_model/rope3d.py)。0.3 是这里的实验乘数。坐标缩放只改变 RoPE 相位。训练最大单轴编码距离为 28.5，外推时为 127 和 255。这个设置同时测试更长 token context 和更大的编码距离。
