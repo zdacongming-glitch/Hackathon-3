@@ -220,6 +220,9 @@ def _validate_checkpoint(
         raise ValueError(f"Stage 1 checkpoint is missing keys: {missing}")
     expected_model = asdict(MaskedTransformerConfig(**stage1_config["model"]))
     checkpoint_model = dict(checkpoint["model_config"])
+    checkpoint_model.setdefault("rope_coordinate_scale", 1.0)
+    if expected_model["rope_coordinate_scale"] != 1.0:
+        raise ValueError("Stage 2 requires unscaled RoPE")
     if checkpoint_model != expected_model:
         raise ValueError(
             "checkpoint model_config differs from the declared Stage 1 config; "
@@ -343,6 +346,8 @@ def _plot_correlations(
     r_seen: float,
     tail_r_max: float,
     stem: Path,
+    model_label: str = "frozen Stage 1 model",
+    title: str | None = None,
 ) -> None:
     figure, axes = plt.subplots(1, 2, figsize=(12.0, 4.8))
     specifications = (
@@ -354,7 +359,7 @@ def _plot_correlations(
         for curve, label, color, style, width_line in (
             (reference, "MC reference", "#222222", "-", 2.4),
             (independent_mc, "independent MC", "#888888", ":", 2.0),
-            (model, "frozen Stage 1 model", "#d95f02", "--", 2.4),
+            (model, model_label, "#d95f02", "--", 2.4),
         ):
             _positive_curve(
                 axis,
@@ -384,13 +389,14 @@ def _plot_correlations(
                     linewidth=1.8,
                     label="$r^{-1/4}$ guide",
                 )
-        axis.axvline(
-            r_seen,
-            color="#1b9e77",
-            linewidth=1.4,
-            linestyle="-.",
-            label="$R_{seen}$",
-        )
+        if r_seen <= r_reference[-1]:
+            axis.axvline(
+                r_seen,
+                color="#1b9e77",
+                linewidth=1.4,
+                linestyle="-.",
+                label="$R_{seen}$",
+            )
         if tail_r_max > r_seen:
             axis.axvspan(r_seen, tail_r_max, color="#1b9e77", alpha=0.08)
         axis.set_xscale("log")
@@ -408,7 +414,7 @@ def _plot_correlations(
         ncol=min(4, len(unique)),
         frameon=False,
     )
-    figure.suptitle(f"Frozen Stage 1 context extrapolation at W={width}", weight="bold")
+    figure.suptitle(title or f"Frozen Stage 1 context extrapolation at W={width}", weight="bold")
     figure.subplots_adjust(bottom=0.22, top=0.84, wspace=0.25)
     _save_figure_pair(figure, stem)
     plt.close(figure)
@@ -421,6 +427,7 @@ def _plot_configurations(
     width: int,
     count: int,
     stem: Path,
+    model_label: str = "Frozen Stage 1 generation",
 ) -> None:
     count = min(count, len(generated), len(reference))
     colors = ListedColormap(["#264653", "#f4a261"])
@@ -434,7 +441,7 @@ def _plot_configurations(
             axis.set_xticks([])
             axis.set_yticks([])
     axes[0, 0].set_title("Independent MC reference")
-    axes[0, 1].set_title("Frozen Stage 1 generation")
+    axes[0, 1].set_title(model_label)
     figure.suptitle(f"Complete W={width} configurations", weight="bold")
     figure.subplots_adjust(top=0.94, hspace=0.08, wspace=0.06)
     _save_figure_pair(figure, stem)

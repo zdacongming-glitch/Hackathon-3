@@ -28,6 +28,7 @@ class MaskedTransformerConfig:
     rope_base: float = 10_000.0
     vocab_size: int = 3
     mask_token: int = 2
+    rope_coordinate_scale: float = 1.0
 
     def __post_init__(self) -> None:
         if self.n_layer < 1:
@@ -48,6 +49,8 @@ class MaskedTransformerConfig:
             raise ValueError("mlp_ratio must be positive")
         if self.rope_base <= 1.0:
             raise ValueError("rope_base must be greater than 1")
+        if not math.isfinite(self.rope_coordinate_scale) or self.rope_coordinate_scale <= 0:
+            raise ValueError("rope_coordinate_scale must be finite and positive")
         if self.vocab_size != 3:
             raise ValueError("the Stage 1 vocabulary is fixed to {spin-, spin+, mask}")
         if self.mask_token != 2:
@@ -76,12 +79,15 @@ def _apply_1d_rope(
 class AxialRoPE2D(nn.Module):
     """Apply independent rotary embeddings to row and column channel halves."""
 
-    def __init__(self, head_dim: int, base: float) -> None:
+    def __init__(
+        self, head_dim: int, base: float, coordinate_scale: float = 1.0
+    ) -> None:
         super().__init__()
         if head_dim % 4 != 0:
             raise ValueError("head_dim must be divisible by 4 for axial 2D RoPE")
         self.head_dim = head_dim
         self.axis_dim = head_dim // 2
+        self.coordinate_scale = coordinate_scale
         inv_freq = 1.0 / (
             base
             ** (
@@ -104,8 +110,16 @@ class AxialRoPE2D(nn.Module):
             raise ValueError("q/k shape is incompatible with the lattice dimensions")
 
         device = q.device
-        row_positions = torch.arange(height, device=device).repeat_interleave(width)
-        col_positions = torch.arange(width, device=device).repeat(height)
+        # Like nanoinfra's spatial RoPE, apply rotary frequencies to real-valued
+        # axis coordinates. The scale changes position phases, not the spin data.
+        row_positions = (
+            torch.arange(height, device=device, dtype=torch.float32)
+            .repeat_interleave(width) * self.coordinate_scale
+        )
+        col_positions = (
+            torch.arange(width, device=device, dtype=torch.float32)
+            .repeat(height) * self.coordinate_scale
+        )
 
         def rotate(x: torch.Tensor) -> torch.Tensor:
             row = _apply_1d_rope(
@@ -139,7 +153,9 @@ class BidirectionalSelfAttention(nn.Module):
         )
         self.out_proj = nn.Linear(config.n_embd, config.n_embd, bias=config.bias)
         self.resid_dropout = nn.Dropout(config.dropout)
-        self.rope = AxialRoPE2D(self.head_dim, config.rope_base)
+        self.rope = AxialRoPE2D(
+            self.head_dim, config.rope_base, config.rope_coordinate_scale
+        )
 
     def forward(self, x: torch.Tensor, height: int, width: int) -> torch.Tensor:
         batch, n_tokens, channels = x.shape

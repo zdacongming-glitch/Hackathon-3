@@ -1,0 +1,54 @@
+{
+  "seed": 314159,
+  "output_dir": "outputs/stage3_smoke",
+  "stage1_config": "configs/stage1_50k_expanded_server.json",
+  "data": {
+    "sources": null,
+    "minimum_train_slow_ess": null,
+    "train_parent_limit": 12,
+    "train_widths": [8, 12],
+    "batch_size_by_width": {"8": 1, "12": 1}
+  },
+  "model": {
+    "n_layer": 1,
+    "n_head": 2,
+    "n_embd": 16,
+    "dropout": 0.0,
+    "rope_base": 32.0,
+    "rope_coordinate_scale": 0.3
+  },
+  "training": {
+    "device": "cpu",
+    "amp_dtype": "none",
+    "max_updates": 2,
+    "gradient_accumulation_steps": 1,
+    "warmup_updates": 1,
+    "validation_interval": 1,
+    "validation_parent_count_by_width": {"8": 2, "12": 2},
+    "validation_t_grid": [0.5],
+    "log_interval": 1,
+    "progress_bar": false
+  },
+  "sampling": {
+    "steps": 2,
+    "seed_repeats": 2
+  },
+  "evaluation": {
+    "extrapolation_widths": [16],
+    "extrapolation_scale": 1.0,
+    "sample_count": 4,
+    "batch_size_by_width": {"8": 1, "12": 1, "16": 1},
+    "r_min": 1,
+    "r_max_fraction": 0.25,
+    "configuration_examples": 1,
+    "progress_bar": false
+  },
+  "attention": {
+    "enabled": true,
+    "t_grid": [0.5, 1.0],
+    "mc_fields": 1,
+    "queries_per_field": 4,
+    "query_chunk_size": 2,
+    "fit_r_min": 1
+  }
+}

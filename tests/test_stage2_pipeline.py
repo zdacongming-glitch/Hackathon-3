@@ -97,6 +97,9 @@ def test_checkpoint_must_match_declared_stage1_model() -> None:
     assert manifest["update"] == 42
     assert manifest["sampler"]["steps"] == 8
 
+    del checkpoint["model_config"]["rope_coordinate_scale"]
+    assert _validate_checkpoint(checkpoint, stage1)["model_config"]["rope_coordinate_scale"] == 1.0
+
     checkpoint["model_config"] = dict(checkpoint["model_config"])
     checkpoint["model_config"]["n_layer"] = 2
     with pytest.raises(ValueError, match="model_config differs"):

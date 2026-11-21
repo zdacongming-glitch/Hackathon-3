@@ -586,6 +586,7 @@ def _train(
     amp_dtype: torch.dtype | None,
     output_dir: Path,
     seed: int,
+    stage_label: str = "Stage 1",
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     training = config["training"]
     data = config["data"]
@@ -682,7 +683,7 @@ def _train(
 
     progress = tqdm(
         range(1, max_updates + 1),
-        desc="Stage 1 training",
+        desc=f"{stage_label} training",
         unit="update",
         dynamic_ncols=True,
         mininterval=0.5,
@@ -1109,6 +1110,7 @@ def _plot_training_loss(
     *,
     objective: str,
     smoothing_window: int = 25,
+    stage_label: str = "Stage 1",
 ) -> None:
     """Plot raw/smoothed training loss and fixed-validation loss."""
     if not history:
@@ -1182,7 +1184,7 @@ def _plot_training_loss(
         )
     axis.set_xlabel("optimizer update")
     axis.set_ylabel("loss")
-    axis.set_title(f"Stage 1 training trajectory: {objective_label}")
+    axis.set_title(f"{stage_label} training trajectory: {objective_label}")
     axis.grid(alpha=0.15, linewidth=0.6)
     axis.spines["top"].set_visible(False)
     axis.spines["right"].set_visible(False)
