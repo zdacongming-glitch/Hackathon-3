@@ -587,6 +587,7 @@ def _train(
     output_dir: Path,
     seed: int,
     stage_label: str = "Stage 1",
+    rope_scale_schedule: np.ndarray | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     training = config["training"]
     data = config["data"]
@@ -641,6 +642,9 @@ def _train(
     accumulation_steps = int(training["gradient_accumulation_steps"])
     if max_updates < 1 or accumulation_steps < 1:
         raise ValueError("max_updates and gradient_accumulation_steps must be positive")
+
+    if rope_scale_schedule is not None and rope_scale_schedule.shape != (max_updates, accumulation_steps):
+        raise ValueError("RoPE schedule must provide one scale for each training microbatch")
 
     use_scaler = amp_dtype == torch.float16
     scaler = torch.amp.GradScaler(device.type, enabled=use_scaler)
@@ -711,6 +715,7 @@ def _train(
         update_sampled_t: list[float] = []
         update_realized_mask_ratio: list[float] = []
         update_widths: list[int] = []
+        update_rope_scales: list[float] = []
         for micro_step in range(accumulation_steps):
             width = _next_training_width(
                 widths,
@@ -748,7 +753,12 @@ def _train(
                 realized_mask_ratio=realized_mask_ratio,
             )
             with _autocast(device, amp_dtype):
-                logits = model(corrupted, mask_ratio=conditioning)
+                if rope_scale_schedule is None:
+                    logits = model(corrupted, mask_ratio=conditioning)
+                else:
+                    scale = float(rope_scale_schedule[update - 1, micro_step])
+                    logits = model(corrupted, mask_ratio=conditioning, rope_scale=scale)
+                    update_rope_scales.append(scale)
                 loss, accuracy = objective_loss_and_accuracy(
                     logits,
                     clean,
@@ -786,6 +796,8 @@ def _train(
             "gradient_norm": float(gradient_norm),
             "microbatch_widths": ",".join(str(value) for value in update_widths),
         }
+        if update_rope_scales:
+            row["microbatch_rope_scales"] = ",".join(f"{value:g}" for value in update_rope_scales)
         should_validate = (
             update == 1
             or update % int(training["validation_interval"]) == 0
@@ -832,6 +844,8 @@ def _train(
                 f"lr={lr:.2e} "
                 f"W={row['microbatch_widths']}"
             )
+            if update_rope_scales:
+                message += f" rope_scale={row['microbatch_rope_scales']}"
             if "val_loss" in row:
                 message += (
                     f" val={row['val_loss']:.4f}"

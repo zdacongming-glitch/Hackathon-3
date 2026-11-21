@@ -22,7 +22,7 @@ def main() -> int:
     parser.add_argument("--widths", type=int, nargs="+", help="Evaluate only these protocol widths.")
     parser.add_argument(
         "--same-scale-control", action="store_true",
-        help="Also evaluate unseen widths using the training RoPE coordinate scale.",
+        help="Also evaluate unseen widths using the validation RoPE coordinate scale.",
     )
     args = parser.parse_args()
     if args.phase == "train" and (args.widths is not None or args.same_scale_control):

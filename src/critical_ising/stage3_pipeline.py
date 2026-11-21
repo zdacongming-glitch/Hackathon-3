@@ -50,7 +50,7 @@ def evaluation_conditions(
         raise ValueError("extrapolation widths must exceed training widths and fit the parent")
     if widths is not None and set(widths).difference(all_widths):
         raise ValueError("requested evaluation widths must be in the Stage 3 protocol")
-    train_scale = float(config["model"]["rope_coordinate_scale"])
+    validation_scale = float(config["model"]["rope_coordinate_scale"])
     test_scale = float(evaluation["extrapolation_scale"])
     if not math.isfinite(test_scale) or test_scale <= 0:
         raise ValueError("extrapolation_scale must be finite and positive")
@@ -63,12 +63,32 @@ def evaluation_conditions(
         if widths is not None and width not in widths:
             continue
         if width in trained:
-            conditions.append((width, train_scale, "val"))
+            conditions.append((width, validation_scale, "val"))
         else:
             conditions.append((width, test_scale, "test"))
-            if same_scale_control and train_scale != test_scale:
-                conditions.append((width, train_scale, "test"))
+            if same_scale_control and validation_scale != test_scale:
+                conditions.append((width, validation_scale, "test"))
     return conditions
+
+
+def build_rope_scale_schedule(
+    scales: list[float], n_widths: int, updates: int, accumulation_steps: int, seed: int,
+) -> np.ndarray:
+    """Randomize complete scale blocks separately for each round-robin width."""
+    if min(n_widths, updates, accumulation_steps) < 1:
+        raise ValueError("width count, updates and accumulation steps must be positive")
+    if (not scales or len(set(scales)) != len(scales)
+            or any(not math.isfinite(scale) or scale <= 0 for scale in scales)):
+        raise ValueError("training RoPE scales must be unique, finite and positive")
+    rng = np.random.default_rng(seed)
+    total = updates * accumulation_steps
+    rounds = math.ceil(total / n_widths)
+    values = np.empty((rounds, n_widths), dtype=np.float64)
+    for start in range(0, rounds, len(scales)):
+        size = min(len(scales), rounds - start)
+        for width_index in range(n_widths):
+            values[start:start + size, width_index] = rng.permutation(scales)[:size]
+    return values.ravel()[:total].reshape(updates, accumulation_steps)
 
 
 def _train_stage3(model, sources, config, *, device, amp_dtype, root, output_dir):
@@ -89,9 +109,26 @@ def _train_stage3(model, sources, config, *, device, amp_dtype, root, output_dir
     )
     val_pool = ParentPool(sources["val"], seed=seed + 1)
     _write_json(output_dir / "train_parent_subset.json", _parent_subset_manifest(train_pool))
+    training = config["training"]
+    widths = data["train_widths"]
+    scales = training.get("rope_coordinate_scales")
+    schedule = None
+    if scales is not None:
+        schedule = build_rope_scale_schedule(
+            scales, len(widths), training["max_updates"],
+            training["gradient_accumulation_steps"], training["rope_scale_schedule_seed"],
+        )
+        _write_csv(output_dir / "rope_scale_group_counts.csv", [
+            {
+                "width": width,
+                "rope_scale": scale,
+                "microbatches": int(np.count_nonzero(schedule.ravel()[i::len(widths)] == scale)),
+            }
+            for i, width in enumerate(widths) for scale in scales
+        ])
     history, summary = _train(
         model, train_pool, val_pool, config, device=device, amp_dtype=amp_dtype,
-        output_dir=output_dir, seed=seed, stage_label="Stage 3",
+        output_dir=output_dir, seed=seed, stage_label="Stage 3", rope_scale_schedule=schedule,
     )
     _write_history(output_dir / "training_history.csv", history)
     _write_json(output_dir / "training_history.json", history)
@@ -289,12 +326,18 @@ def run_stage3(
     if len(sources["test"]) < 4:
         raise ValueError("Stage 3 requires four independent test chains")
     model_config = MaskedTransformerConfig(**config["model"])
+    train_scales = config["training"].get(
+        "rope_coordinate_scales", [model_config.rope_coordinate_scale]
+    )
+    if not train_scales:
+        raise ValueError("train_rope_scales must not be empty")
     model = MaskedSpinTransformer(model_config).to(device)
     result: dict[str, Any] = {
         "status": "running", "output_dir": str(output), "phase": phase,
         "trained_widths": config["data"]["train_widths"],
-        "train_rope_scale": model_config.rope_coordinate_scale,
-        "train_max_coordinate_span": model_config.rope_coordinate_scale * (
+        "train_rope_scales": train_scales,
+        "validation_rope_scale": model_config.rope_coordinate_scale,
+        "train_max_coordinate_span": max(train_scales) * (
             max(config["data"]["train_widths"]) - 1
         ),
         "environment": stage1_environment_report(device, model), "conditions": {},
@@ -302,6 +345,8 @@ def run_stage3(
         "attention_config": attention,
         "evaluation_config": config["evaluation"],
     }
+    if len(train_scales) == 1:
+        result["train_rope_scale"] = train_scales[0]
     _write_json(output / "source_manifest.json", _source_manifest(sources, root))
     if phase != "evaluate":
         result["training"] = _train_stage3(

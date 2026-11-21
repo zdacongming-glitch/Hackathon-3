@@ -1,6 +1,6 @@
 {
   "seed": 271829,
-  "output_dir": "outputs/stage3_multiscale",
+  "output_dir": "outputs/stage3_rope_scale_groups",
   "stage1_config": "configs/stage1_50k_expanded_server.json",
   "data": {
     "train_widths": [32, 48, 64, 80, 96],
@@ -11,13 +11,18 @@
     "rope_coordinate_scale": 0.3
   },
   "training": {
-    "validation_parent_count_by_width": {"32": 64, "48": 64, "64": 64, "80": 64, "96": 64}
+    "validation_parent_count_by_width": {"32": 64, "48": 64, "64": 64, "80": 64, "96": 64},
+    "rope_coordinate_scales": [
+      0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0, 1.1, 1.2, 1.3, 1.4, 1.5, 1.6,
+      1.7, 1.8, 1.9, 2.0, 2.1, 2.2, 2.3, 2.4, 2.5, 2.6, 2.7, 2.8, 2.9, 3.0
+    ],
+    "rope_scale_schedule_seed": 332829
   },
   "evaluation": {
-    "extrapolation_widths": [128, 256],
+    "extrapolation_widths": [128],
     "extrapolation_scale": 1.0,
     "sample_count": 256,
-    "batch_size_by_width": {"32": 4, "48": 2, "64": 1, "80": 1, "96": 1, "128": 1, "256": 1},
+    "batch_size_by_width": {"32": 4, "48": 2, "64": 1, "80": 1, "96": 1, "128": 1},
     "r_min": 2,
     "r_max_fraction": 0.25,
     "configuration_examples": 3,

@@ -58,22 +58,18 @@ python scripts/run_stage2_context_extrapolation.py \
 
 ## Stage 3：多尺寸训练与空间 RoPE 外推
 
-首次正式本地运行已完成，覆盖训练内五个尺寸和外推尺寸 128。关键图、误差表和复现命令见 [Stage 3 结果](results/stage3_multiscale/README.md)。
+正式本地运行已完成。分组训练后，128 宽度的连通两点关联误差由 82.06% 降至 36.70%。生成仍有明显磁化偏置。误差表、图像和复现命令见 [Stage 3 结果](results/stage3_multiscale/README.md)。
 
-Stage 3 沿用 Stage 1 的逐自旋 masked Transformer、NELBO 和 absorbing sampler。训练宽度为 32、48、64、80、96，空间 RoPE 的坐标乘数为 0.3。见过的宽度以 0.3 从全 MASK 生成，与验证集 MC 裁剪比较。宽度 128、256 以 1.0 生成，与独立测试链的 MC 裁剪比较。每种条件另有一组独立 MC 作为误差参照。
+Stage 3 沿用 Stage 1 的逐自旋 masked Transformer、NELBO 和 absorbing sampler。在 32、48、64、80、96 五个训练宽度上，各自均衡分配 28 档 RoPE 坐标乘数，从 0.3 到 3.0，步长 0.1。每个微批次共享一个乘数。评估用固定乘数 0.3 生成五个训练内尺寸，用 1.0 生成宽度 128。每个条件都与独立的 Wolff MC 裁剪比较。
 
-空间坐标与频率相乘的写法，以及固定空间频率底数 32，来自 [nanoinfra 的 preview 空间 RoPE](https://github.com/suning-git/nanoinfra/blob/13f7b5ee3612bfade685762d20e3eee1e1a7070d/exemplars/nano_world_model/rope3d.py)。0.3 是这里的实验乘数。坐标缩放只改变 RoPE 相位。训练最大单轴编码距离为 28.5，外推时为 127 和 255。这个设置同时测试更长 token context 和更大的编码距离。
+空间坐标与频率相乘的写法，以及固定空间频率底数 32，来自 [nanoinfra 的 preview 空间 RoPE](https://github.com/suning-git/nanoinfra/blob/13f7b5ee3612bfade685762d20e3eee1e1a7070d/exemplars/nano_world_model/rope3d.py)。训练的最大单轴编码距离为 285，覆盖了宽度 128、乘数 1.0 的单轴跨度 127。
 
 ```bash
 python scripts/run_stage3.py --config configs/stage3_smoke.json
-python scripts/run_stage3.py --config configs/stage3_multiscale.json --phase train
-python scripts/run_stage3.py --config configs/stage3_multiscale.json --phase evaluate --widths 32 48 64 80 96
-python scripts/run_stage3.py --config configs/stage3_multiscale.json --phase evaluate --widths 128 256 --same-scale-control
+python scripts/run_stage3.py --config configs/stage3_multiscale.json --phase all
 ```
 
-最后一条命令额外用训练乘数 0.3 重跑同样的外推宽度。两种乘数使用同一个 checkpoint、MC 裁剪和采样种子。省略 `--same-scale-control` 时只评估指定的 1.0 条件。正式配置沿用 Stage 1 的 50,000 updates 和 64 个反向步骤，每个评估条件生成 256 个样本。分批评估同一个 checkpoint 时，结果会汇总到同一份表格。
-
-结果写入 `outputs/stage3_multiscale/`。每个条件都保存两点关联图、完整晶格对比、原始样本和指标。Attention 从带 mask 的 MC 裁剪和实际反向采样中间状态抽取，按层、head、噪声时间和物理距离记录每个 key 的平均权重。图中 1 表示均匀 attention，CSV 同时记录逐 head 的幂律及指数拟合。两点关联的长程尾部沿用 Stage 2 的保守定义，以最大训练宽度的一半为起点，分析至测试宽度的四分之一。因此正式配置中只有 256 有这个尾部区间，128 仍报告整段评估区间内的关联误差。
+正式配置运行 50,000 步训练和 64 步反向采样，每个评估条件生成 256 个样本，最大生成宽度为 128。结果写入 `outputs/stage3_rope_scale_groups/`，包括训练记录、两点关联、完整晶格对比和逐层 attention 距离诊断。
 
 ## Stage 0 的目标
 

@@ -103,6 +103,7 @@ class AxialRoPE2D(nn.Module):
         k: torch.Tensor,
         height: int,
         width: int,
+        coordinate_scale: float | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         if q.shape != k.shape:
             raise ValueError("q and k must have the same shape")
@@ -110,15 +111,16 @@ class AxialRoPE2D(nn.Module):
             raise ValueError("q/k shape is incompatible with the lattice dimensions")
 
         device = q.device
+        scale = self.coordinate_scale if coordinate_scale is None else coordinate_scale
         # Like nanoinfra's spatial RoPE, apply rotary frequencies to real-valued
         # axis coordinates. The scale changes position phases, not the spin data.
         row_positions = (
             torch.arange(height, device=device, dtype=torch.float32)
-            .repeat_interleave(width) * self.coordinate_scale
+            .repeat_interleave(width) * scale
         )
         col_positions = (
             torch.arange(width, device=device, dtype=torch.float32)
-            .repeat(height) * self.coordinate_scale
+            .repeat(height) * scale
         )
 
         def rotate(x: torch.Tensor) -> torch.Tensor:
@@ -157,7 +159,9 @@ class BidirectionalSelfAttention(nn.Module):
             self.head_dim, config.rope_base, config.rope_coordinate_scale
         )
 
-    def forward(self, x: torch.Tensor, height: int, width: int) -> torch.Tensor:
+    def forward(
+        self, x: torch.Tensor, height: int, width: int, rope_scale: float | None = None
+    ) -> torch.Tensor:
         batch, n_tokens, channels = x.shape
         q, k, v = self.qkv(x).split(self.n_embd, dim=-1)
 
@@ -170,7 +174,7 @@ class BidirectionalSelfAttention(nn.Module):
             ).transpose(1, 2)
 
         q, k, v = map(split_heads, (q, k, v))
-        q, k = self.rope(q, k, height, width)
+        q, k = self.rope(q, k, height, width, rope_scale)
         attended = F.scaled_dot_product_attention(
             q,
             k,
@@ -212,8 +216,10 @@ class TransformerBlock(nn.Module):
         self.ln_mlp = nn.LayerNorm(config.n_embd)
         self.mlp = MLP(config)
 
-    def forward(self, x: torch.Tensor, height: int, width: int) -> torch.Tensor:
-        x = x + self.attention(self.ln_attention(x), height, width)
+    def forward(
+        self, x: torch.Tensor, height: int, width: int, rope_scale: float | None = None
+    ) -> torch.Tensor:
+        x = x + self.attention(self.ln_attention(x), height, width, rope_scale)
         return x + self.mlp(self.ln_mlp(x))
 
 
@@ -289,8 +295,12 @@ class MaskedSpinTransformer(nn.Module):
         self,
         tokens: torch.Tensor,
         mask_ratio: torch.Tensor | float | None = None,
+        *,
+        rope_scale: float | None = None,
     ) -> torch.Tensor:
-        """Return spin logits with shape ``(B, H, W, 2)``."""
+        """Return spin logits with shape ``(B, H, W, 2)`` for one RoPE scale per batch."""
+        if rope_scale is not None and (not math.isfinite(rope_scale) or rope_scale <= 0.0):
+            raise ValueError("rope_scale must be finite and positive")
 
         if tokens.ndim != 3:
             raise ValueError("tokens must have shape (B, H, W)")
@@ -317,7 +327,7 @@ class MaskedSpinTransformer(nn.Module):
         conditioning = self.mask_conditioner(ratios)[:, None, :]
         x = self.input_dropout(x + conditioning)
         for block in self.blocks:
-            x = block(x, height, width)
+            x = block(x, height, width, rope_scale)
         logits = self.output_head(self.final_norm(x))
         return logits.view(batch, height, width, 2)
 

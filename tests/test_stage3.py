@@ -1,12 +1,17 @@
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
 import pytest
 import torch
 
-from critical_ising.masked_transformer import AxialRoPE2D
+from critical_ising.masked_transformer import (
+    AxialRoPE2D, MaskedSpinTransformer, MaskedTransformerConfig,
+)
 from critical_ising.stage3_attention import attention_decay_fits, attention_shells
-from critical_ising.stage3_pipeline import evaluation_conditions, load_stage3_config
+from critical_ising.stage3_pipeline import (
+    build_rope_scale_schedule, evaluation_conditions, load_stage3_config,
+)
 
 
 def test_fractional_rope_applies_scale_to_both_axes():
@@ -44,6 +49,38 @@ def test_multiscale_config_selects_the_requested_conditions():
     config = load_stage3_config(root / "configs/stage3_multiscale.json", root)
     assert evaluation_conditions(config, None, False) == [
         (32, 0.3, "val"), (48, 0.3, "val"), (64, 0.3, "val"),
-        (80, 0.3, "val"), (96, 0.3, "val"), (128, 1.0, "test"), (256, 1.0, "test"),
+        (80, 0.3, "val"), (96, 0.3, "val"), (128, 1.0, "test"),
     ]
     assert evaluation_conditions(config, [128], True) == [(128, 1.0, "test"), (128, 0.3, "test")]
+
+
+def test_batch_rope_scale_matches_model_with_same_fixed_scale():
+    config = MaskedTransformerConfig(n_layer=2, n_head=2, n_embd=16, rope_base=32)
+    model = MaskedSpinTransformer(config).eval()
+    fixed = MaskedSpinTransformer(replace(config, rope_coordinate_scale=0.3)).eval()
+    fixed.load_state_dict(model.state_dict())
+    tokens = torch.arange(18).view(2, 3, 3) % 3
+    with torch.inference_mode():
+        original = model(tokens)
+        override = model(tokens, rope_scale=0.3)
+        torch.testing.assert_close(override, fixed(tokens))
+        torch.testing.assert_close(model(tokens), original)
+        assert not torch.equal(override, original)
+
+
+def test_grouped_config_balances_scales_separately_at_every_width():
+    root = Path(__file__).resolve().parents[1]
+    config = load_stage3_config(root / "configs/stage3_multiscale.json", root)
+    scales = config["training"]["rope_coordinate_scales"]
+    assert scales == [i / 10 for i in range(3, 31)]
+    assert evaluation_conditions(config, None, False)[-1] == (128, 1.0, "test")
+    assert all(width < 256 for width, _, _ in evaluation_conditions(config, None, False))
+    n_widths = len(config["data"]["train_widths"])
+    schedule = build_rope_scale_schedule(scales, n_widths, updates=145, accumulation_steps=2, seed=123)
+    view = schedule.ravel().reshape(-1, n_widths)
+    for width_scales in view.T:
+        for start in (0, 28):
+            assert sorted(width_scales[start:start + 28]) == scales
+    np.testing.assert_array_equal(
+        schedule, build_rope_scale_schedule(scales, n_widths, 145, 2, 123)
+    )

@@ -355,7 +355,7 @@ def _plot_correlations(
         ("correlation_connected", "Connected correlation $G_c(r)$"),
     )
     r_reference = np.asarray(reference["r"], dtype=np.float64)
-    for axis, (key, title) in zip(axes, specifications, strict=True):
+    for axis, (key, panel_title) in zip(axes, specifications, strict=True):
         for curve, label, color, style, width_line in (
             (reference, "MC reference", "#222222", "-", 2.4),
             (independent_mc, "independent MC", "#888888", ":", 2.0),
@@ -403,7 +403,7 @@ def _plot_correlations(
         axis.set_yscale("log")
         axis.set_xlabel("distance $r$")
         axis.set_ylabel("correlation")
-        axis.set_title(title)
+        axis.set_title(panel_title)
         axis.grid(True, which="both", alpha=0.2)
     handles, labels = axes[0].get_legend_handles_labels()
     unique = dict(zip(labels, handles, strict=False))
