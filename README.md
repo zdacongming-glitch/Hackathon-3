@@ -58,7 +58,7 @@ python scripts/run_stage2_context_extrapolation.py \
 
 ## Stage 3：多尺寸训练与空间 RoPE 外推
 
-正式本地运行已完成。分组训练后，128 宽度的连通两点关联误差由 82.06% 降至 36.70%。生成仍有明显磁化偏置。误差表、图像和复现命令见 [Stage 3 结果](results/stage3_multiscale/README.md)。
+正式本地运行已完成。分组训练在 $W=128$、推理乘数 1.0 时的连通两点关联误差为 36.70%，仍有明显磁化偏置。[Stage 3 结果](results/stage3_multiscale/README.md)包含误差表、图像和复现命令。补充实验统一使用三组模型的 50,000 步最终权重，并新增固定 1.0 训练对照、同乘数中心裁剪、局部 Gibbs 检验和采样步数扫描。详见 [Stage 3 补充实验](results/stage3_multiscale/README.md#stage-3-补充实验rope-对照与生成失效诊断)。
 
 Stage 3 沿用 Stage 1 的逐自旋 masked Transformer、NELBO 和 absorbing sampler。在 32、48、64、80、96 五个训练宽度上，各自均衡分配 28 档 RoPE 坐标乘数，从 0.3 到 3.0，步长 0.1。每个微批次共享一个乘数。评估用固定乘数 0.3 生成五个训练内尺寸，用 1.0 生成宽度 128。每个条件都与独立的 Wolff MC 裁剪比较。
 
