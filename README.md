@@ -60,6 +60,8 @@ python scripts/run_stage2_context_extrapolation.py \
 
 正式本地运行已完成。分组训练在 $W=128$、推理乘数 1.0 时的连通两点关联误差为 36.70%，仍有明显磁化偏置。[Stage 3 结果](results/stage3_multiscale/README.md)包含误差表、图像和复现命令。补充实验统一使用三组模型的 50,000 步最终权重，并新增固定 1.0 训练对照、同乘数中心裁剪、局部 Gibbs 检验和采样步数扫描。详见 [Stage 3 补充实验](results/stage3_multiscale/README.md#stage-3-补充实验rope-对照与生成失效诊断)。
 
+最新的[磁化偏差消融](results/stage3_multiscale/spin_symmetry/README.md)发现：偏差主要在反向采样最初约 5% 的格点揭开时形成。冻结权重、在推断时施加全局翻转对称性，可以消除系统性正负偏好；但这既不表示原模型学会了该对称性，也不证明临界长程关联已恢复。
+
 Stage 3 沿用 Stage 1 的逐自旋 masked Transformer、NELBO 和 absorbing sampler。在 32、48、64、80、96 五个训练宽度上，各自均衡分配 28 档 RoPE 坐标乘数，从 0.3 到 3.0，步长 0.1。每个微批次共享一个乘数。评估用固定乘数 0.3 生成五个训练内尺寸，用 1.0 生成宽度 128。每个条件都与独立的 Wolff MC 裁剪比较。
 
 空间坐标与频率相乘的写法，以及固定空间频率底数 32，来自 [nanoinfra 的 preview 空间 RoPE](https://github.com/suning-git/nanoinfra/blob/13f7b5ee3612bfade685762d20e3eee1e1a7070d/exemplars/nano_world_model/rope3d.py)。训练的最大单轴编码距离为 285，覆盖了宽度 128、乘数 1.0 的单轴跨度 127。
